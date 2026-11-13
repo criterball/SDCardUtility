@@ -33,6 +33,11 @@ The Backup tab analyses the card, detects the OS and shows how much data will re
   - Reads the card back and checks it against the image's SHA-256.
   - Rebuilds the GPT backup header at the end of a different-size card.
 
+## Diagnostics
+- Card info: exact size, write-protect state, reader details, and card ID registers (Linux native slots).
+- Read-only surface scan with a speed map and bad-sector list.
+- **Quick fake check**: writes a pattern to about 256 areas spread over the card (~64 MB), reads it back, then puts the original data back and checks it. It catches cards whose writes past the real capacity are discarded or wrap around onto lower addresses, and estimates the real capacity. Fakes that wrap at an unusual size can slip through, which the full capacity test (planned) will catch.
+
 ## Not yet implemented
 - Shrinking ext4 so an image fits a smaller card (planned).
 - Expanding the last partition on a larger card (planned; Raspberry Pi OS expands itself on first boot).
@@ -63,5 +68,7 @@ SDCardUtility --cli list
 SDCardUtility --cli analyze <disk|file.img> [--check]   # --check cross-verifies the ext4 data map
 SDCardUtility --cli backup  <disk> <out.img.gz> [--full] [--no-verify]
 SDCardUtility --cli restore <image> <disk> --yes-erase [--no-verify]
+SDCardUtility --cli scan <disk> [--seconds N]
+SDCardUtility --cli fakecheck <disk> --yes-write
    add --log <file> to save output
 ```

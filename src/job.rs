@@ -61,7 +61,7 @@ impl Progress {
         }
         Ok(())
     }
-    fn add(&self, n: u64) {
+    pub(crate) fn add(&self, n: u64) {
         self.done.fetch_add(n, Relaxed);
     }
 }

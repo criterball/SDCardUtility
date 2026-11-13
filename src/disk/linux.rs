@@ -102,7 +102,7 @@ pub fn open_read(d: &DiskInfo) -> Result<RawDisk> {
 
 pub struct Guard;
 
-pub fn open_write(d: &DiskInfo, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)> {
+pub fn open_write(d: &DiskInfo, _clear_layout: bool, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)> {
     let all = mounts();
     let name = d.id.clone();
     let mut devs = vec![format!("/dev/{name}")];

@@ -191,7 +191,7 @@ pub struct Guard {
     _volumes: Vec<File>,
 }
 
-pub fn open_write(d: &DiskInfo, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)> {
+pub fn open_write(d: &DiskInfo, clear_layout: bool, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)> {
     let n = disk_number(d)?;
     if system_disks().contains(&n) {
         bail!("refusing to write to the system disk");
@@ -225,12 +225,14 @@ pub fn open_write(d: &DiskInfo, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)
         .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
         .open(&d.path)
         .with_context(|| format!("cannot open {} for writing (run as administrator)", d.id))?;
-    // Remove the old partition table so Windows cannot remount anything mid-write.
-    match ioctl(&f, IOCTL_DISK_DELETE_DRIVE_LAYOUT, &[], &mut []) {
-        Ok(_) => log("Cleared old partition table".into()),
-        Err(e) => log(format!("Note: could not clear partition table ({e}), continuing")),
+    if clear_layout {
+        // Remove the old partition table so Windows cannot remount anything mid-write.
+        match ioctl(&f, IOCTL_DISK_DELETE_DRIVE_LAYOUT, &[], &mut []) {
+            Ok(_) => log("Cleared old partition table".into()),
+            Err(e) => log(format!("Note: could not clear partition table ({e}), continuing")),
+        }
+        let _ = ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
     }
-    let _ = ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
     Ok((RawDisk::new(f, d.size, d.sector), Guard { _volumes: locked }))
 }
 

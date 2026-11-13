@@ -4,6 +4,7 @@ mod analyze;
 mod cli;
 mod device;
 mod disk;
+mod fakecheck;
 mod fs;
 mod gui;
 mod image;

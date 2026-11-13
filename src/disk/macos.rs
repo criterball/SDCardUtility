@@ -79,7 +79,7 @@ pub fn open_read(d: &DiskInfo) -> Result<RawDisk> {
 
 pub struct Guard;
 
-pub fn open_write(d: &DiskInfo, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)> {
+pub fn open_write(d: &DiskInfo, _clear_layout: bool, log: &dyn Fn(String)) -> Result<(RawDisk, Guard)> {
     let st = Command::new("diskutil").args(["unmountDisk", &format!("/dev/{}", d.id)]).status();
     if !st.map(|s| s.success()).unwrap_or(false) {
         bail!("could not unmount /dev/{} — close programs using it", d.id);

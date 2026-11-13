@@ -164,7 +164,31 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
                 Err(e) => return Err(e),
             }
         }
-        _ => bail!("commands: list | analyze | backup | restore | scan"),
+        Some("fakecheck") => {
+            let d = find_disk(a.get(1).ok_or_else(|| anyhow::anyhow!("fakecheck <disk> --yes-write"))?)?;
+            if !has("--yes-write") {
+                bail!("fakecheck writes test data (and restores it): pass --yes-write to confirm");
+            }
+            let map = std::sync::Arc::new(std::sync::Mutex::new(crate::fakecheck::FakeMap::default()));
+            let m2 = map.clone();
+            let p = job::spawn(true, move |p| crate::fakecheck::fake_check(d, p, &m2));
+            let r = wait(&p, out);
+            let m = map.lock().unwrap();
+            let line: String = m
+                .areas
+                .iter()
+                .map(|a| match a.1 {
+                    crate::fakecheck::AreaState::Good => '.',
+                    crate::fakecheck::AreaState::Aliased => 'A',
+                    crate::fakecheck::AreaState::Lost => 'X',
+                    crate::fakecheck::AreaState::Error => 'E',
+                    crate::fakecheck::AreaState::Pending => '?',
+                })
+                .collect();
+            say!(format!("areas: {line}"));
+            say!(r?);
+        }
+        _ => bail!("commands: list | analyze | backup | restore | scan | fakecheck"),
     }
     Ok(())
 }

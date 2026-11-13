@@ -48,9 +48,17 @@ pub fn open_read(d: &DiskInfo) -> Result<RawDisk> {
     platform::open_read(d)
 }
 
-/// Unmount/lock every volume on the disk and open it for writing.
+/// Unmount/lock every volume on the disk and open it for writing a whole new image.
+/// On Windows the old partition table is deleted first so nothing can remount mid-write.
 pub fn open_write(d: &DiskInfo, log: &dyn Fn(String)) -> Result<WriteSession> {
-    let (disk, guard) = platform::open_write(d, log)?;
+    let (disk, guard) = platform::open_write(d, true, log)?;
+    Ok(WriteSession { disk, _guard: Some(guard) })
+}
+
+/// Like `open_write`, but leaves the partition table alone: for tests that must put
+/// every byte back exactly (the fake check).
+pub fn open_write_in_place(d: &DiskInfo, log: &dyn Fn(String)) -> Result<WriteSession> {
+    let (disk, guard) = platform::open_write(d, false, log)?;
     Ok(WriteSession { disk, _guard: Some(guard) })
 }
 

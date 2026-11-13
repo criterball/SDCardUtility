@@ -112,6 +112,18 @@ impl RawDisk {
         self.f.sync_all().context("flush to card")?;
         Ok(())
     }
+
+    /// Drop OS-cached pages so the next reads really come from the card.
+    /// Windows opens disks unbuffered and macOS uses raw /dev/rdisk, so only Linux needs this.
+    pub fn drop_cache(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let fd = self.f.as_raw_fd();
+            libc::fsync(fd);
+            libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
 }
 
 impl BlockDev for RawDisk {
