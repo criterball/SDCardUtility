@@ -256,6 +256,36 @@ pub fn disk_of_path(path: &std::path::Path) -> Option<String> {
     volume_disks(&format!("\\\\.\\{vol}")).first().map(|n| format!("Disk {n}"))
 }
 
+const IOCTL_DISK_IS_WRITABLE: u32 = 0x0007_0024;
+const ERROR_WRITE_PROTECT: i32 = 19;
+
+pub fn card_details(d: &DiskInfo) -> super::CardDetails {
+    let mut c = super::CardDetails::default();
+    let Ok(f) = OpenOptions::new().access_mode(GENERIC_READ).share_mode(SHARE_RW).open(&d.path) else { return c };
+    c.read_only = match ioctl(&f, IOCTL_DISK_IS_WRITABLE, &[], &mut []) {
+        Ok(_) => Some(false),
+        Err(e) if e.raw_os_error() == Some(ERROR_WRITE_PROTECT) => Some(true),
+        Err(_) => None,
+    };
+    let q = [0u8; 12];
+    let mut desc = vec![0u8; 1024];
+    if ioctl(&f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut desc).is_ok() {
+        let rev = cstr_at(&desc, u32::from_le_bytes(desc[20..24].try_into().unwrap()));
+        let serial = cstr_at(&desc, u32::from_le_bytes(desc[24..28].try_into().unwrap()));
+        if !rev.is_empty() {
+            c.fields.push(("Reader firmware".into(), rev));
+        }
+        if !serial.is_empty() {
+            c.fields.push(("Reader serial".into(), serial));
+        }
+    }
+    c.fields.push((
+        "Card ID (CID)".into(),
+        "not available through USB readers on Windows (Linux with a built-in SD slot can read it)".into(),
+    ));
+    c
+}
+
 pub fn is_elevated() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }

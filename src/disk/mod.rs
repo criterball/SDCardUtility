@@ -63,6 +63,19 @@ pub fn is_elevated() -> bool {
     platform::is_elevated()
 }
 
+/// Extra hardware facts for the Diagnostics tab.
+#[derive(Clone, Debug, Default)]
+pub struct CardDetails {
+    /// Some(true) = card/reader reports write protection (lock switch or worn-out card).
+    pub read_only: Option<bool>,
+    /// Label/value pairs: firmware, serial, card ID registers (Linux native slots) ...
+    pub fields: Vec<(String, String)>,
+}
+
+pub fn card_details(d: &DiskInfo) -> CardDetails {
+    platform::card_details(d)
+}
+
 pub struct WriteSession {
     pub disk: RawDisk,
     _guard: Option<platform::Guard>,

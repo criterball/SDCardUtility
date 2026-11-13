@@ -17,6 +17,35 @@ type Shared<T> = Arc<Mutex<Option<T>>>;
 enum Tab {
     Backup,
     Restore,
+    Diagnostics,
+}
+
+fn spawn_analysis(d: DiskInfo) -> Shared<Result<Analysis, String>> {
+    let slot = Arc::new(Mutex::new(None));
+    let s2 = slot.clone();
+    std::thread::spawn(move || {
+        let r = disk::open_read(&d)
+            .and_then(|mut dev| crate::analyze::analyze(&mut dev, &d.model))
+            .map_err(|e| format!("{e:#}"));
+        *s2.lock().unwrap() = Some(r);
+    });
+    slot
+}
+
+/// Compare the reported size with standard retail capacities.
+fn capacity_note(size: u64) -> (String, bool) {
+    const STD: [u64; 12] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+    let gb = size as f64 / 1e9;
+    let nominal = STD.iter().copied().find(|&s| gb <= s as f64 * 1.001).unwrap_or(2048);
+    let ratio = gb / nominal as f64;
+    if ratio >= 0.89 {
+        (format!("Reported size matches a {nominal} GB card ({:.1}% of nominal — normal)", ratio * 100.0), true)
+    } else {
+        (
+            format!("Reported size {gb:.2} GB is unusual for a {nominal} GB card ({:.0}% of nominal) — check the label", ratio * 100.0),
+            false,
+        )
+    }
 }
 
 struct Confirm {
@@ -45,6 +74,13 @@ pub struct App {
     r_expand: bool,
     r_verify: bool,
     confirm: Option<Confirm>,
+    // diagnostics
+    d_sel: Option<String>,
+    d_analysis: Shared<Result<Analysis, String>>,
+    d_analysed: Option<String>,
+    d_details: Option<disk::CardDetails>,
+    scan: Arc<Mutex<job::ScanMap>>,
+    scan_disk: Option<String>,
     // job
     job: Option<Arc<Progress>>,
     job_name: String,
@@ -66,7 +102,7 @@ fn default_folder() -> PathBuf {
 /// `--tab restore` and `--image <file>`.
 #[derive(Default, Clone)]
 pub struct Start {
-    pub restore_tab: bool,
+    pub tab: Option<String>,
     pub image: Option<PathBuf>,
     pub folder: Option<PathBuf>,
 }
@@ -77,7 +113,7 @@ impl Start {
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
-                "--tab" => s.restore_tab = it.next().is_some_and(|t| t == "restore"),
+                "--tab" => s.tab = it.next().cloned(),
                 "--image" => s.image = it.next().map(PathBuf::from),
                 "--folder" => s.folder = it.next().map(PathBuf::from),
                 _ => {}
@@ -120,15 +156,25 @@ impl App {
             r_expand: false,
             r_verify: true,
             confirm: None,
+            d_sel: None,
+            d_analysis: Arc::new(Mutex::new(None)),
+            d_analysed: None,
+            d_details: None,
+            scan: Arc::new(Mutex::new(job::ScanMap::default())),
+            scan_disk: None,
             job: None,
             job_name: String::new(),
             last: None,
             log: vec![],
         };
         app.refresh();
-        if start.restore_tab {
-            app.tab = Tab::Restore;
-            app.r_sel = app.disks.first().map(|d| d.path.clone());
+        match start.tab.as_deref() {
+            Some("restore") => {
+                app.tab = Tab::Restore;
+                app.r_sel = app.disks.first().map(|d| d.path.clone());
+            }
+            Some("diagnostics") => app.tab = Tab::Diagnostics,
+            _ => {}
         }
         if let Some(f) = start.folder {
             app.b_folder = f;
@@ -154,10 +200,15 @@ impl App {
         };
         keep(&mut self.b_sel, &self.disks);
         keep(&mut self.r_sel, &self.disks);
+        keep(&mut self.d_sel, &self.disks);
         if self.b_sel.is_none() {
             self.b_sel = self.disks.first().map(|d| d.path.clone());
         }
+        if self.d_sel.is_none() {
+            self.d_sel = self.disks.first().map(|d| d.path.clone());
+        }
         self.analysed = None; // re-analyse current selection
+        self.d_analysed = None;
     }
 
     fn disk(&self, path: &Option<String>) -> Option<DiskInfo> {
@@ -174,14 +225,119 @@ impl App {
             return;
         }
         self.analysed = Some(d.path.clone());
-        let slot = Arc::new(Mutex::new(None));
-        self.analysis = slot.clone();
-        std::thread::spawn(move || {
-            let r = disk::open_read(&d)
-                .and_then(|mut dev| crate::analyze::analyze(&mut dev, &d.model))
-                .map_err(|e| format!("{e:#}"));
-            *slot.lock().unwrap() = Some(r);
+        self.analysis = spawn_analysis(d);
+    }
+
+    fn diagnostics_tab(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        ui.label(RichText::new("Card").strong());
+        ui.add_enabled_ui(!busy, |ui| {
+            Self::disk_combo(ui, "dsel", &self.disks, &mut self.d_sel);
         });
+        let Some(d) = self.disk(&self.d_sel) else { return };
+        if self.d_analysed.as_deref() != Some(d.path.as_str()) {
+            self.d_analysed = Some(d.path.clone());
+            self.d_details = Some(disk::card_details(&d));
+            self.d_analysis = spawn_analysis(d.clone());
+        }
+        ui.add_space(4.0);
+        let det = self.d_details.clone().unwrap_or_default();
+        egui::Grid::new("dinfo").num_columns(2).spacing([18.0, 5.0]).striped(true).show(ui, |ui| {
+            ui.label("Model");
+            ui.label(&d.model);
+            ui.end_row();
+            ui.label("Device");
+            ui.label(format!("{}  ({})", d.id, d.path));
+            ui.end_row();
+            ui.label("Connection");
+            ui.label(&d.bus);
+            ui.end_row();
+            ui.label("Reported size");
+            ui.label(format!("{}  ({} bytes, {} sectors of {} bytes)", human(d.size), group_digits(d.size), group_digits(d.size / d.sector.max(1) as u64), d.sector));
+            ui.end_row();
+            ui.label("Mounted as");
+            ui.label(if d.mounts.is_empty() { "not mounted".to_string() } else { d.mounts.join("  ") });
+            ui.end_row();
+            ui.label("Write protection");
+            match det.read_only {
+                Some(false) => ui.colored_label(GREEN, "Writable"),
+                Some(true) => ui.colored_label(
+                    RED,
+                    "READ-ONLY. Either the lock switch on the card/adapter is set, or the card has worn out and locked itself \
+                     to protect your data. If it isn't the switch: back the card up now, then replace it.",
+                ),
+                None => ui.label("unknown"),
+            };
+            ui.end_row();
+            for (k, v) in &det.fields {
+                ui.label(k);
+                ui.label(v);
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Capacity").strong());
+        let (note, ok) = capacity_note(d.size);
+        ui.colored_label(if ok { GREEN } else { AMBER }, note);
+        ui.label(
+            RichText::new("A fake card can report any size it likes. Only a write test proves the real capacity (Quick fake check — coming in v0.2).")
+                .small()
+                .weak(),
+        );
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Partitions and filesystems").strong());
+        let an = self.d_analysis.lock().unwrap().clone();
+        match an {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading card layout…");
+                });
+            }
+            Some(Err(e)) => {
+                ui.colored_label(RED, e);
+            }
+            Some(Ok(a)) => {
+                show_layout(ui, &a);
+                let beyond: Vec<String> = a
+                    .table
+                    .parts
+                    .iter()
+                    .filter(|p| p.end() > a.disk_size)
+                    .map(|p| format!("#{}", p.num))
+                    .collect();
+                if !beyond.is_empty() {
+                    ui.colored_label(
+                        RED,
+                        format!(
+                            "Partition {} extends past the end of the card. Typical of a fake card, or of an image written to a smaller card.",
+                            beyond.join(", ")
+                        ),
+                    );
+                }
+                if a.table.parts.is_empty() {
+                    ui.colored_label(AMBER, "No partition table found. The card may be blank, or its partition table may be damaged.");
+                }
+                ui.label(format!("A backup of this card will copy {} of {}", human(a.used_bytes()), human(a.disk_size)));
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Surface scan (read-only)").strong());
+        ui.label(RichText::new("Reads every sector to find unreadable or slow areas. Nothing is written to the card.").small().weak());
+        if ui.add_enabled(!busy, egui::Button::new("Start surface scan")).clicked() {
+            let map = Arc::new(Mutex::new(job::ScanMap::default()));
+            self.scan = map.clone();
+            self.scan_disk = Some(d.path.clone());
+            self.job_name = "Surface scan".into();
+            self.last = None;
+            let dd = d.clone();
+            self.job = Some(job::spawn(false, move |p| job::surface_scan(dd, p, &map)));
+        }
+        if self.scan_disk.as_deref() == Some(d.path.as_str()) {
+            draw_scan_map(ui, &self.scan.lock().unwrap());
+        }
     }
 
     fn pick_image(&mut self, p: PathBuf) {
@@ -203,6 +359,7 @@ impl App {
             ui.add_enabled_ui(!busy, |ui| {
                 ui.selectable_value(&mut self.tab, Tab::Backup, RichText::new("  Backup  ").size(16.0));
                 ui.selectable_value(&mut self.tab, Tab::Restore, RichText::new("  Restore  ").size(16.0));
+                ui.selectable_value(&mut self.tab, Tab::Diagnostics, RichText::new("  Diagnostics  ").size(16.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled(!busy, egui::Button::new("⟳ Refresh cards")).clicked() {
@@ -481,6 +638,59 @@ impl App {
     }
 }
 
+/// 40 x 10 grid; each cell is 1/400 of the card. Colour = read speed relative to the median.
+fn draw_scan_map(ui: &mut egui::Ui, m: &job::ScanMap) {
+    if m.cells.is_empty() {
+        return;
+    }
+    let mut speeds: Vec<f64> = m.cells.iter().filter(|c| c.secs > 0.0).map(|c| c.bytes as f64 / c.secs).collect();
+    speeds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = speeds.get(speeds.len() / 2).copied().unwrap_or(1.0);
+    let cols = 40;
+    let rows = m.cells.len().div_ceil(cols);
+    let w = ui.available_width().min(640.0);
+    let cw = w / cols as f32;
+    let ch = 12.0;
+    let (resp, painter) = ui.allocate_painter(egui::vec2(w, ch * rows as f32), egui::Sense::hover());
+    let o = resp.rect.min;
+    for (i, c) in m.cells.iter().enumerate() {
+        let (r, col) = (i / cols, i % cols);
+        let rect = egui::Rect::from_min_size(o + egui::vec2(col as f32 * cw, r as f32 * ch), egui::vec2(cw - 1.5, ch - 1.5));
+        let color = if c.bad_sectors > 0 {
+            RED
+        } else if c.secs == 0.0 {
+            Color32::from_gray(60)
+        } else if (c.bytes as f64 / c.secs) < median * 0.4 {
+            AMBER
+        } else {
+            GREEN
+        };
+        painter.rect_filled(rect, 1.5, color);
+    }
+    ui.horizontal(|ui| {
+        ui.colored_label(GREEN, "■ OK");
+        ui.colored_label(AMBER, "■ slow (<40% of typical speed)");
+        ui.colored_label(RED, "■ unreadable sectors");
+        ui.colored_label(Color32::from_gray(110), "■ not scanned yet");
+    });
+    if m.bad_total > 0 {
+        let list: Vec<String> = m.bad.iter().take(10).map(|b| format!("sector {}", b / 512)).collect();
+        ui.colored_label(RED, format!("{} unreadable sectors, e.g. {}", m.bad_total, list.join(", ")));
+    }
+}
+
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn show_layout(ui: &mut egui::Ui, a: &Analysis) {
     if let Some(n) = &a.os_name {
         ui.label(RichText::new(format!("Detected: {n}{}", if a.is_rpi { "  (Raspberry Pi)" } else { "" })).color(GREEN));
@@ -515,10 +725,12 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 Tab::Backup => self.backup_tab(ui),
                 Tab::Restore => self.restore_tab(ui),
+                Tab::Diagnostics => self.diagnostics_tab(ui),
             });
         });
         self.confirm_window(ctx);
-        let analysing = self.analysis.lock().unwrap().is_none() && self.analysed.is_some();
+        let analysing = (self.analysis.lock().unwrap().is_none() && self.analysed.is_some())
+            || (self.d_analysis.lock().unwrap().is_none() && self.d_analysed.is_some());
         if self.job.is_some() || analysing {
             ctx.request_repaint_after(Duration::from_millis(150));
         }

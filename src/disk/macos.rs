@@ -107,6 +107,27 @@ pub fn disk_of_path(path: &std::path::Path) -> Option<String> {
     if num.is_empty() { None } else { Some(format!("disk{num}")) }
 }
 
+pub fn card_details(d: &DiskInfo) -> super::CardDetails {
+    let info = run("diskutil", &["info", &format!("/dev/{}", d.id)]);
+    let ro = field(&info, "Media Read-Only");
+    let ro = if ro.is_empty() { field(&info, "Read-Only Media") } else { ro };
+    let mut c = super::CardDetails {
+        read_only: match ro {
+            "Yes" => Some(true),
+            "No" => Some(false),
+            _ => None,
+        },
+        fields: vec![],
+    };
+    for k in ["Device Location", "Removable Media", "Solid State", "Media Type"] {
+        let v = field(&info, k);
+        if !v.is_empty() {
+            c.fields.push((k.into(), v.into()));
+        }
+    }
+    c
+}
+
 pub fn is_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }

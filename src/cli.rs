@@ -133,7 +133,38 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
             let m = wait(&p, out)?;
             say!(m);
         }
-        _ => bail!("commands: list | analyze | backup | restore"),
+        Some("scan") => {
+            let d = find_disk(a.get(1).ok_or_else(|| anyhow::anyhow!("scan <disk> [--seconds N]"))?)?;
+            let secs: u64 = a.iter().position(|x| x == "--seconds").and_then(|i| a.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let map = std::sync::Arc::new(std::sync::Mutex::new(job::ScanMap::default()));
+            let m2 = map.clone();
+            let p = job::spawn(true, move |p| job::surface_scan(d, p, &m2));
+            if secs > 0 {
+                let p2 = p.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    p2.cancel.store(true, Relaxed);
+                });
+            }
+            let r = wait(&p, out);
+            let m = map.lock().unwrap();
+            let scanned: Vec<_> = m.cells.iter().filter(|c| c.secs > 0.0).collect();
+            let speeds: Vec<u64> = scanned.iter().map(|c| (c.bytes as f64 / c.secs) as u64).collect();
+            say!(format!(
+                "cells scanned {}/{}  bad sectors {}  speed min {}/s max {}/s",
+                scanned.len(),
+                m.cells.len(),
+                m.bad_total,
+                human(speeds.iter().copied().min().unwrap_or(0)),
+                human(speeds.iter().copied().max().unwrap_or(0))
+            ));
+            match r {
+                Ok(msg) => say!(msg),
+                Err(e) if secs > 0 && e.to_string().contains("cancelled") => say!(format!("stopped after {secs}s as requested")),
+                Err(e) => return Err(e),
+            }
+        }
+        _ => bail!("commands: list | analyze | backup | restore | scan"),
     }
     Ok(())
 }

@@ -277,6 +277,95 @@ pub fn log_analysis(a: &Analysis, p: &Progress) {
     }
 }
 
+// =============================================================== surface scan
+
+pub const SCAN_CELLS: usize = 400;
+
+#[derive(Clone, Copy, Default)]
+pub struct ScanCell {
+    pub bytes: u64,
+    pub secs: f64,
+    pub bad_sectors: u32,
+}
+
+#[derive(Default)]
+pub struct ScanMap {
+    pub cells: Vec<ScanCell>,
+    pub bad: Vec<u64>, // first bad sector offsets (bytes)
+    pub bad_total: u64,
+}
+
+/// Read every sector of the card (never writes). Fills `map` as it goes.
+pub fn surface_scan(d: DiskInfo, p: &Progress, map: &Mutex<ScanMap>) -> Result<String> {
+    let mut dev = disk::open_read(&d)?;
+    let size = dev.size;
+    let sector = dev.sector;
+    {
+        let mut m = map.lock().unwrap();
+        *m = ScanMap { cells: vec![ScanCell::default(); SCAN_CELLS], ..Default::default() };
+    }
+    let cell_of = |off: u64| ((off as u128 * SCAN_CELLS as u128 / size as u128) as usize).min(SCAN_CELLS - 1);
+    p.phase("Surface scan (read-only)", size);
+    let mut buf = AlignedBuf::new(CHUNK);
+    let mut off = 0u64;
+    let started = Instant::now();
+    while off < size {
+        p.check()?;
+        let n = (CHUNK as u64).min(size - off) as usize;
+        let t = Instant::now();
+        let mut bad_here = Vec::new();
+        if dev.read_aligned(off, &mut buf[..n]).is_err() {
+            // Retry in 64 KiB pieces, then single sectors, to pin down bad sectors.
+            let mut o = 0usize;
+            while o < n {
+                let k = (64 << 10).min(n - o);
+                if dev.read_aligned(off + o as u64, &mut buf[o..o + k]).is_err() {
+                    let mut s = 0usize;
+                    while s < k {
+                        let so = off + (o + s) as u64;
+                        if dev.read_aligned(so, &mut buf[o + s..o + s + sector as usize]).is_err() {
+                            bad_here.push(so);
+                        }
+                        s += sector as usize;
+                    }
+                }
+                o += k;
+            }
+        }
+        let secs = t.elapsed().as_secs_f64();
+        {
+            let mut m = map.lock().unwrap();
+            let c = cell_of(off);
+            m.cells[c].bytes += n as u64;
+            m.cells[c].secs += secs;
+            for &b in &bad_here {
+                m.cells[cell_of(b)].bad_sectors += 1;
+                if m.bad.len() < 200 {
+                    m.bad.push(b);
+                }
+            }
+            m.bad_total += bad_here.len() as u64;
+        }
+        if !bad_here.is_empty() {
+            p.log(format!("{} unreadable sector(s) near {}", bad_here.len(), human(off)));
+        }
+        off += n as u64;
+        p.add(n as u64);
+    }
+    let el = started.elapsed().as_secs_f64().max(0.001);
+    let m = map.lock().unwrap();
+    let speeds: Vec<f64> = m.cells.iter().filter(|c| c.secs > 0.0).map(|c| c.bytes as f64 / c.secs).collect();
+    let min = speeds.iter().cloned().fold(f64::INFINITY, f64::min);
+    let avg = size as f64 / el;
+    let verdict = if m.bad_total == 0 { "no unreadable sectors".to_string() } else { format!("{} UNREADABLE sectors — back up your data and replace this card", m.bad_total) };
+    Ok(format!(
+        "Scan complete: {verdict}. Average read {}/s, slowest area {}/s, time {}",
+        human(avg as u64),
+        human(min as u64),
+        crate::util::human_duration(el)
+    ))
+}
+
 // ==================================================================== restore
 
 pub struct RestoreOpts {

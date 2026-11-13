@@ -5,3 +5,4 @@
 *.img.gz.json
 *.img.gz.sha256
 *.log
+/docs/.shots-done

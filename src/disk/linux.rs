@@ -150,6 +150,43 @@ pub fn disk_of_path(path: &std::path::Path) -> Option<String> {
     }
 }
 
+pub fn card_details(d: &DiskInfo) -> super::CardDetails {
+    let base = format!("/sys/block/{}", d.id);
+    let mut c = super::CardDetails {
+        read_only: match read_trim(&format!("{base}/ro")).as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        },
+        fields: vec![],
+    };
+    // Native SD/MMC slots expose the card's own registers (USB readers hide them).
+    for (k, label) in [
+        ("name", "Card product name"),
+        ("manfid", "Manufacturer ID"),
+        ("oemid", "OEM / application ID"),
+        ("serial", "Card serial"),
+        ("date", "Manufacture date"),
+        ("hwrev", "Hardware revision"),
+        ("fwrev", "Firmware revision"),
+        ("cid", "CID register"),
+        ("csd", "CSD register"),
+    ] {
+        let v = read_trim(&format!("{base}/device/{k}"));
+        if !v.is_empty() {
+            c.fields.push((label.into(), v));
+        }
+    }
+    if c.fields.is_empty() {
+        let rev = read_trim(&format!("{base}/device/rev"));
+        if !rev.is_empty() {
+            c.fields.push(("Reader firmware".into(), rev));
+        }
+        c.fields.push(("Card ID (CID)".into(), "not available through this USB reader".into()));
+    }
+    c
+}
+
 pub fn is_elevated() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
