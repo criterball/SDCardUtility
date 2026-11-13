@@ -5,14 +5,14 @@ Created 2026-11-13. A portable Win32 GUI app that backs up and restores SD / mic
 ## Decisions (agreed with the user)
 | Topic | Decision |
 |---|---|
-| Image format | `.img.gz` (gzip). Raspberry Pi Imager and Etcher can flash it; the app restores `.img.gz` and plain `.img` |
+| Image format | `.img.gz` (gzip). Raspberry Pi Imager and Etcher can flash it; the app restores `.img.gz`, `.img.xz` and plain `.img` |
 | Smaller target cards | Yes: shrink the Linux (ext4) filesystem to its minimum, PiShrink-style |
 | Larger target cards | Ask each time: a checkbox to grow the last partition and its filesystem to fill the card |
 | Interface | Win32 GUI window |
 
 ## Tech (as built)
 The original C++/MinGW plan was replaced by **Rust** so one code base runs on Windows, Linux and macOS.
-- Rust + egui/eframe GUI, `rfd` file dialogs, `flate2` (zlib-rs) gzip, `sha2`, `serde_json` sidecars.
+- Rust + egui/eframe GUI, `rfd` file dialogs, `flate2` (zlib-rs) gzip, `lzma-rs` xz (restore only), `sha2`, `serde_json` sidecars.
 - Windows: manifest embedded by `build.rs` sets `requireAdministrator`. `--features dev-unelevated` skips it for tests.
 - Portable toolchain: `. .\env.ps1` (Rust under `%TOOLS_ROOT%\tools`). Tests: `cargo test --release --features dev-unelevated`.
 - CI: `ci/github-build.yml` builds and tests Windows (MSVC), Linux and macOS (arm64).
@@ -29,7 +29,13 @@ src/
   partition.rs   MBR (incl. logical) and GPT parse/rewrite
   fs/ext4.rs     read-only ext4: superblock, group bitmaps, journal state, os-release
   fs/fat.rs      FAT12/16/32 used-cluster map, label
-  image.rs       gzip streaming, sidecar, hashing
+  image.rs       gzip/xz streaming, sidecar, hashing
+  rescue.rs      error-tolerant reader for failing cards (backup Rescue mode)
+  fatcheck.rs    FAT12/16/32 consistency check + safe metadata repairs
+  carve.rs       photo/video recovery by content (structure-walking length detection)
+  rescuemap.rs   two-pass ddrescue-style rescue image + resumable map file
+  findpart.rs    scan for FAT/exFAT/ext/swap headers missing from the table; MBR rebuild
+  sdformat.rs    SD-spec format plans (FAT32/exFAT layouts), written by job::format_card
   device.rs      RawDisk / FileDev block I/O (aligned, unbuffered)
   disk/          per-OS enumeration, lock/dismount, open_write / open_write_in_place
   fakecheck.rs   quick non-destructive fake-capacity check; shared pattern + SectorIo trait
@@ -55,8 +61,8 @@ src/
 ## Milestones
 - **v0.1** (done): list cards, backup to `.img.gz` (used blocks only, auto-naming), restore + verify, GPT backup header fix-up.
 - **v0.2 Diagnostics** (done): card info, surface scan, quick fake check, full capacity test, speed benchmark.
-- **v0.3 Recovery**: rescue imaging (ddrescue style), lost-partition recovery, FAT repair, file carving, SD-spec formatting.
-- **v0.4 Resize**: ext4 shrink for smaller cards, expand on restore, `.img.xz` input.
+- **v0.3 Recovery** (GUI: Recovery tab): rescue imaging (done Nov 14: backup Rescue mode `rescue.rs`; two-pass resumable Rescue image with ddrescue map `rescuemap.rs`), lost-partition recovery (finder + MBR rebuild with undo file done Nov 14, `findpart.rs`), FAT check + safe repairs (done Nov 14, `fatcheck.rs`), file carving (done Nov 14, `carve.rs`: JPEG/PNG/MP4/MOV), SD-spec formatting (done Nov 14, `sdformat.rs`: FAT32 ≤32 GB / exFAT above, BU-aligned, quick or full erase).
+- **v0.4 Resize**: ext4 shrink for smaller cards, expand on restore, `.img.xz` input (done early, Nov 14).
 
 ## Testing
 - Unit tests use synthetic disk images made in `temp` (no hardware needed).

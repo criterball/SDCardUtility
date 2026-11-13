@@ -1,5 +1,6 @@
 //! Filesystem probing for one partition.
 
+pub mod exfat;
 pub mod ext4;
 pub mod fat;
 
@@ -58,7 +59,14 @@ pub fn probe(dev: &mut dyn BlockDev, p: &Part) -> FsInfo {
     }
     if &head[3..11] == b"EXFAT   " {
         info.kind = "exFAT".into();
-        info.note = "exFAT: copied in full".into();
+        match exfat::open(dev, p.start, p.size) {
+            Ok(Some(e)) => {
+                info.label = e.label;
+                info.used = Some(e.used);
+            }
+            Ok(None) => {}
+            Err(e) => info.note = format!("{e}; copied in full"),
+        }
         return info;
     }
     if &head[3..11] == b"NTFS    " {

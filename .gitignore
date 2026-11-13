@@ -6,3 +6,4 @@
 *.img.gz.sha256
 *.log
 /docs/.shots-done
+/scripts/hw_test.ps1

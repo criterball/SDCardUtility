@@ -1,8 +1,15 @@
 //! Hidden developer/test command line:  SDCardUtility --cli <command> ... [--log file]
 //!   list
 //!   analyze <disk|image.img>
-//!   backup  <disk> <out.img.gz> [--full] [--no-verify]
+//!   backup  <disk> <out.img.gz> [--full] [--no-verify] [--rescue]
 //!   restore <image> <disk> --yes-erase [--no-verify]
+//!   format  <disk> --yes-erase [--fat32|--exfat] [--label NAME] [--overwrite]   (SD-spec quick format)
+//!   rebuild-table <disk> --yes [--deep]   (scan, save old sector 0 next to the exe's cwd, write new MBR)
+//!   restore-mbr <sector0.bin> <disk> --yes
+//!   rescue  <disk|image> <out.img>   (ddrescue-style, resumable via <out.img>.map)
+//!   carve   <disk|image> <out-folder>   (recover JPEG/PNG/MP4/MOV by content, read-only)
+//!   fatcheck <disk|image> [--repair]   (repair only on a card; undo file saved to the current folder)
+//!   findparts <disk|image.img> [--deep]   (read-only lost-partition scan + proposed MBR preview)
 //! <disk> is the id shown by `list` (e.g. 4, "Disk 4", sdb, disk4).
 
 use crate::device::FileDev;
@@ -116,9 +123,130 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
             say!(format!("image_end={} used={} ({} ranges) suggested='{}'", human(an.image_end), human(an.used_bytes()), an.used.0.len(), an.suggested_name));
             out.extend(p.log.lock().unwrap().iter().cloned());
         }
+        Some("format") => {
+            let d = a.get(1).ok_or_else(|| anyhow::anyhow!("format <disk> --yes-erase [--fat32|--exfat] [--label NAME]"))?;
+            if !has("--yes-erase") {
+                bail!("format erases the card: pass --yes-erase to confirm");
+            }
+            let disk = find_disk(d)?;
+            use crate::sdformat::FsKind;
+            let kind = if has("--fat32") { FsKind::Fat32 } else if has("--exfat") { FsKind::ExFat } else { FsKind::for_size(disk.size) };
+            let overwrite = has("--overwrite");
+            let label = a.iter().position(|x| x == "--label").and_then(|i| a.get(i + 1)).cloned().unwrap_or_default();
+            let p = job::spawn(true, move |p| job::format_card(disk, kind, label, overwrite, p));
+            let m = wait(&p, out)?;
+            say!(m);
+        }
+        Some("rebuild-table") => {
+            let d = a.get(1).ok_or_else(|| anyhow::anyhow!("rebuild-table <disk> --yes [--deep]"))?;
+            if !has("--yes") {
+                bail!("rebuild-table rewrites sector 0: pass --yes to confirm");
+            }
+            let disk = find_disk(d)?;
+            let found = crate::findpart::scan(&mut disk::open_read(&disk)?, has("--deep"), |_| true)?;
+            let dir = std::env::current_dir()?;
+            let p = job::spawn(true, move |p| job::rebuild_table(disk, found, dir, p));
+            let m = wait(&p, out)?;
+            say!(m);
+        }
+        Some("restore-mbr") => {
+            let (Some(f), Some(d)) = (a.get(1), a.get(2)) else { bail!("restore-mbr <sector0.bin> <disk> --yes") };
+            if !has("--yes") {
+                bail!("restore-mbr rewrites sector 0: pass --yes to confirm");
+            }
+            let (disk, file) = (find_disk(d)?, PathBuf::from(f));
+            let p = job::spawn(true, move |p| job::restore_mbr(disk, file, p));
+            let m = wait(&p, out)?;
+            say!(m);
+        }
+        Some("rescue") => {
+            let (Some(d), Some(o)) = (a.get(1), a.get(2)) else { bail!("rescue <disk> <out.img>") };
+            let img = PathBuf::from(o);
+            if PathBuf::from(d).is_file() {
+                // Image file as the source (testing, or re-rescuing a copied image).
+                let mut dev = FileDev::open(&PathBuf::from(d))?;
+                let mut tick = |_: &crate::rescuemap::Map| true;
+                let m = crate::rescuemap::rescue(&mut dev, &img, 2, crate::rescuemap::Hooks { tick: &mut tick, log: &|s| println!("{s}") })?;
+                say!(format!("rescued {}, unreadable {}", human(m.total(crate::rescuemap::St::Done)), human(m.total(crate::rescuemap::St::Bad))));
+            } else {
+                let disk = find_disk(d)?;
+                let p = job::spawn(true, move |p| job::rescue_card(disk, img, p));
+                let m = wait(&p, out)?;
+                say!(m);
+            }
+        }
+        Some("carve") => {
+            let (Some(d), Some(o)) = (a.get(1), a.get(2)) else { bail!("carve <disk|image> <out-folder>") };
+            let dir = PathBuf::from(o);
+            if PathBuf::from(d).is_file() {
+                let mut dev = FileDev::open(&PathBuf::from(d))?;
+                let got = crate::carve::carve(&mut dev, &dir, &mut |_, _| true)?;
+                say!(format!("{} file(s) recovered to {}", got.len(), dir.display()));
+            } else {
+                let disk = find_disk(d)?;
+                let p = job::spawn(true, move |p| job::carve_card(disk, dir, p));
+                let m = wait(&p, out)?;
+                say!(m);
+            }
+        }
+        Some("fatcheck") => {
+            let d = a.get(1).ok_or_else(|| anyhow::anyhow!("fatcheck <disk|image> [--repair]"))?;
+            if PathBuf::from(d).is_file() {
+                let p = Progress::new(true);
+                let (m, _) = job::fat_check_dev(&mut FileDev::open(&PathBuf::from(d))?, &p)?;
+                out.extend(p.log.lock().unwrap().iter().cloned());
+                say!(m);
+            } else {
+                let (disk, repair, dir) = (find_disk(d)?, has("--repair"), std::env::current_dir()?);
+                let p = job::spawn(true, move |p| job::fat_check(disk, repair, dir, p));
+                let m = wait(&p, out)?;
+                say!(m);
+            }
+        }
+        Some("findparts") => {
+            let t = a.get(1).ok_or_else(|| anyhow::anyhow!("findparts <disk|image> [--deep]"))?;
+            let pb = PathBuf::from(t);
+            let mut dev: Box<dyn crate::device::BlockDev> =
+                if pb.is_file() { Box::new(FileDev::open(&pb)?) } else { Box::new(disk::open_read(&find_disk(t)?)?) };
+            let deep = has("--deep");
+            let size = dev.size();
+            let mut last = std::time::Instant::now();
+            let found = crate::findpart::scan(&mut *dev, deep, |d| {
+                if last.elapsed().as_secs() >= 5 {
+                    eprintln!("  scanned {} of {}", human(d), human(size));
+                    last = std::time::Instant::now();
+                }
+                true
+            })?;
+            say!(format!("{} filesystem(s) found ({} scan):", found.len(), if deep { "deep" } else { "quick" }));
+            for f in &found {
+                say!(format!(
+                    "  {:<6} start {} (sector {}), size {}, label '{}'",
+                    f.kind, f.offset, f.offset / 512, human(f.size), f.label
+                ));
+            }
+            if !found.is_empty() {
+                // Preview only: show the MBR a rebuild would write. Nothing is written.
+                let mut old = [0u8; 512];
+                dev.read_at(0, &mut old)?;
+                match crate::findpart::build_mbr(&found, size, &old) {
+                    Ok(m) => {
+                        say!("Proposed MBR (preview, not written):".to_string());
+                        for i in 0..4 {
+                            let e = &m[446 + i * 16..462 + i * 16];
+                            let (s0, n) = (u32::from_le_bytes(e[8..12].try_into()?), u32::from_le_bytes(e[12..16].try_into()?));
+                            if e[4] != 0 {
+                                say!(format!("  #{} type 0x{:02X} start sector {s0}, {n} sectors ({})", i + 1, e[4], human(n as u64 * 512)));
+                            }
+                        }
+                    }
+                    Err(e) => say!(format!("No MBR can be proposed: {e}")),
+                }
+            }
+        }
         Some("backup") => {
             let (Some(d), Some(o)) = (a.get(1), a.get(2)) else { bail!("backup <disk> <out.img.gz>") };
-            let opts = job::BackupOpts { disk: find_disk(d)?, out: PathBuf::from(o), skip_free: !has("--full"), verify: !has("--no-verify") };
+            let opts = job::BackupOpts { disk: find_disk(d)?, out: PathBuf::from(o), skip_free: !has("--full"), verify: !has("--no-verify"), rescue: has("--rescue") };
             let p = job::spawn(true, move |p| job::backup(opts, p));
             let m = wait(&p, out)?;
             say!(m);

@@ -118,6 +118,11 @@ impl Ranges {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn free_space_of_temp_dir() {
+        let f = super::free_space(&std::env::temp_dir().join("does/not/exist/yet.img")).expect("free space");
+        assert!(f > 0);
+    }
     use super::*;
     #[test]
     fn ranges_merge() {
@@ -133,5 +138,28 @@ mod tests {
         assert!(r.overlaps(4, 6));
         assert!(!r.overlaps(5, 10));
         assert_eq!(sanitize_name(" Raspberry Pi OS (bookworm) "), "Raspberry_Pi_OS_bookworm");
+    }
+}
+
+/// Free bytes available to this user on the volume holding `path` (or its nearest existing parent).
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut avail = 0u64;
+        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(avail)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
     }
 }

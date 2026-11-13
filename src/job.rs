@@ -90,6 +90,8 @@ pub struct BackupOpts {
     pub out: PathBuf,
     pub skip_free: bool,
     pub verify: bool,
+    /// Rescue mode for failing cards: read around errors, zero-fill unreadable sectors.
+    pub rescue: bool,
 }
 
 pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
@@ -100,7 +102,12 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
     }
     p.phase("Analysing card", 0);
     // Read-only handle: the source card is never written.
-    let mut dev = disk::open_read(&o.disk)?;
+    let mut dev = crate::rescue::RescueDev::new(disk::open_read(&o.disk)?, 2);
+    dev.active = o.rescue;
+    dev.stop = Some(&p.cancel);
+    if o.rescue {
+        p.log("Rescue mode: read errors are retried sector by sector; unreadable sectors are stored as zeros".into());
+    }
     let a = analyze(&mut dev, &o.disk.model)?;
     log_analysis(&a, p);
     let ranges = if o.skip_free {
@@ -117,6 +124,15 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
         human(ranges.total())
     ));
 
+    if let Some(free) = crate::util::free_space(&o.out) {
+        if free < ranges.total() {
+            p.log(format!(
+                "Warning: only {} free at the destination for up to {} of data. Compression usually makes the image much smaller, but the backup may run out of space.",
+                human(free),
+                human(ranges.total())
+            ));
+        }
+    }
     let part = part_path(&o.out);
     let file = std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
     let fname = o.out.file_name().map(|s| s.to_string_lossy().trim_end_matches(".gz").to_string()).unwrap_or_default();
@@ -187,7 +203,22 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
         partitions: a.table.parts.clone(),
         used: ranges.0.clone(),
         min_restore_size: a.image_end,
+        bad: dev.bad().0.clone(),
     };
+    if o.rescue {
+        let b = dev.bad();
+        if b.0.is_empty() {
+            p.log(format!("Rescue: no unreadable sectors ({} read errors recovered by retrying)", dev.errors));
+        } else {
+            p.log(format!("Rescue: {} unreadable in {} area(s), stored as zeros:", human(b.total()), b.0.len()));
+            for &(s, e) in b.0.iter().take(20) {
+                p.log(format!("  bytes {s}..{e} (sectors {}..{})", s / 512, e.div_ceil(512)));
+            }
+            if b.0.len() > 20 {
+                p.log(format!("  … {} more listed in the .json sidecar", b.0.len() - 20));
+            }
+        }
+    }
     image::save_meta(&o.out, &meta)?;
     let name = o.out.file_name().unwrap().to_string_lossy().to_string();
     std::fs::write(sha_path(&o.out), format!("{file_hash} *{name}\n"))?;
@@ -380,8 +411,11 @@ pub fn measure_image(path: &Path, p: &Progress) -> Result<(u64, Option<String>, 
     if let Some(m) = image::load_meta(path) {
         return Ok((m.image_size, Some(m.sha256.clone()), Some(m)));
     }
-    if !image::is_gzip(path) {
-        let _ = image::open_stream(path)?; // rejects xz with a clear message
+    if image::is_xz(path) {
+        if let Some(n) = image::xz_uncompressed_size(path) {
+            return Ok((n, None, None));
+        }
+    } else if !image::is_gzip(path) {
         return Ok((std::fs::metadata(path)?.len(), None, None));
     }
     let len = std::fs::metadata(path)?.len();
@@ -595,4 +629,334 @@ fn fix_gpt(ws: &mut disk::WriteSession, p: &Progress) -> Result<()> {
         p.log("GPT backup header rebuilt at end of card".into());
     }
     Ok(())
+}
+
+/// One filesystem found by the lost-partition scan, and whether the current table lists it.
+#[derive(Clone, Debug)]
+pub struct LostFs {
+    pub fs: crate::findpart::Found,
+    pub in_table: bool,
+}
+
+/// Read-only scan for filesystems missing from the partition table.
+pub fn find_lost(d: DiskInfo, deep: bool, p: &Progress, out: &Mutex<Option<Vec<LostFs>>>) -> Result<String> {
+    let mut dev = disk::open_read(&d)?;
+    let table = partition::parse(&mut dev).map(|t| t.parts).unwrap_or_default();
+    p.log(format!("Current partition table lists {} partition(s)", table.iter().filter(|x| !x.container).count()));
+    p.phase(if deep { "Deep scan for lost partitions" } else { "Quick scan for lost partitions" }, d.size);
+    let found = crate::findpart::scan(&mut dev, deep, |n| {
+        p.done.store(n, Relaxed);
+        !p.cancel.load(Relaxed)
+    })?;
+    p.check()?;
+    let res: Vec<LostFs> = found
+        .into_iter()
+        .map(|f| {
+            let in_table = table.iter().any(|t| !t.container && t.start == f.offset);
+            LostFs { fs: f, in_table }
+        })
+        .collect();
+    let lost = res.iter().filter(|x| !x.in_table).count();
+    for x in &res {
+        p.log(format!(
+            "  {} {} at sector {} ({}), label '{}'{}",
+            x.fs.kind,
+            human(x.fs.size),
+            x.fs.offset / 512,
+            human(x.fs.offset),
+            x.fs.label,
+            if x.in_table { "" } else { "  ← NOT in the partition table" }
+        ));
+    }
+    if lost > 0 {
+        let all: Vec<_> = res.iter().map(|x| x.fs.clone()).collect();
+        let mut old = [0u8; 512];
+        dev.read_at(0, &mut old)?;
+        match crate::findpart::build_mbr(&all, d.size, &old) {
+            Ok(m) => {
+                p.log("A rebuilt MBR would list (preview only, nothing written):".into());
+                for i in 0..4 {
+                    let e = &m[446 + i * 16..462 + i * 16];
+                    if e[4] != 0 {
+                        let s0 = u32::from_le_bytes(e[8..12].try_into()?);
+                        let n = u32::from_le_bytes(e[12..16].try_into()?);
+                        p.log(format!("  #{} type 0x{:02X} start sector {s0}, {}", i + 1, e[4], human(n as u64 * 512)));
+                    }
+                }
+            }
+            Err(e) => p.log(format!("No MBR can be proposed from these results: {e}")),
+        }
+    }
+    *out.lock().unwrap() = Some(res.clone());
+    Ok(match (res.len(), lost) {
+        (0, _) => "No filesystems found".into(),
+        (n, 0) => format!("{n} filesystem(s) found, all listed in the partition table"),
+        (n, l) => format!("{n} filesystem(s) found, {l} missing from the partition table (nothing was changed)"),
+    })
+}
+
+/// Quick-format the whole card per the SD specification (new MBR + one FAT32/exFAT
+/// partition). Only filesystem metadata is written; old data in the clusters is not
+/// overwritten but becomes unreachable. Everything written is read back and compared.
+pub fn format_card(d: DiskInfo, kind: crate::sdformat::FsKind, label: String, overwrite: bool, p: &Progress) -> Result<String> {
+    let now = disk::list_disks()?;
+    if !now.iter().any(|x| x.path == d.path && x.size == d.size) {
+        bail!("card changed or was removed — refresh and select it again");
+    }
+    let serial = (chrono::Local::now().timestamp() as u32) ^ (d.size as u32).rotate_left(7);
+    let plan = crate::sdformat::plan(d.size, kind, &label, serial)?;
+    p.log(format!("Format plan: {}", plan.summary()));
+    p.phase("Preparing card", 0);
+    let log = |s: String| p.log(s);
+    let mut ws = disk::open_write(&d, &log)?;
+    let mut buf = AlignedBuf::new(CHUNK);
+    if overwrite {
+        // Full erase: zeros over every sector, so old files can't be recovered.
+        p.phase("Erasing card (writing zeros)", d.size);
+        buf.fill(0);
+        let mut off = 0u64;
+        while off < ws.disk.size {
+            p.check()?;
+            let n = (CHUNK as u64).min(ws.disk.size - off) as usize;
+            ws.disk.write_aligned(off, &buf[..n])?;
+            off += n as u64;
+            p.add(n as u64);
+        }
+        ws.disk.flush()?;
+        p.log(format!("Erased {} with zeros", human(ws.disk.size)));
+    }
+    p.phase("Writing filesystem", plan.bytes());
+    for (off, data) in &plan.writes {
+        for (i, c) in data.chunks(CHUNK).enumerate() {
+            p.check()?;
+            buf[..c.len()].copy_from_slice(c);
+            ws.disk.write_aligned(off + (i * CHUNK) as u64, &buf[..c.len()])?;
+            p.add(c.len() as u64);
+        }
+    }
+    ws.disk.flush()?;
+    ws.disk.drop_cache();
+    p.phase("Verifying", plan.bytes());
+    for (off, data) in &plan.writes {
+        for (i, c) in data.chunks(CHUNK).enumerate() {
+            p.check()?;
+            ws.disk.read_aligned(off + (i * CHUNK) as u64, &mut buf[..c.len()])?;
+            if &buf[..c.len()] != c {
+                let _ = ws.finish(&log);
+                bail!("VERIFY FAILED at offset {}: the card did not keep what was written — it may be faulty or fake", off + (i * CHUNK) as u64);
+            }
+            p.add(c.len() as u64);
+        }
+    }
+    ws.finish(&log)?;
+    Ok(format!("Formatted {} as {}{}", d.id, plan.summary(), if label.trim().is_empty() { String::new() } else { format!(", label '{}'", label.trim()) }))
+}
+
+/// Write a rebuilt MBR listing the filesystems found by the lost-partition scan.
+/// The current sector 0 is saved to `undo_dir` first (restore it with `restore-mbr`).
+/// Only sector 0 is written; filesystem data is not touched.
+pub fn rebuild_table(d: DiskInfo, found: Vec<crate::findpart::Found>, undo_dir: PathBuf, p: &Progress) -> Result<String> {
+    let now = disk::list_disks()?;
+    if !now.iter().any(|x| x.path == d.path && x.size == d.size) {
+        bail!("card changed or was removed — refresh and select it again");
+    }
+    let mut old = [0u8; 512];
+    disk::open_read(&d)?.read_at(0, &mut old)?;
+    let mbr = crate::findpart::build_mbr(&found, d.size, &old)?;
+    // A GPT disk keeps its real table elsewhere; refuse rather than half-convert it.
+    if (0..4).any(|i| old[446 + i * 16 + 4] == 0xEE) {
+        bail!("this card uses GPT; rebuilding is only supported for MBR cards");
+    }
+    std::fs::create_dir_all(&undo_dir)?;
+    let undo = undo_dir.join(format!("mbr-backup_{}_{}.bin", crate::util::sanitize_name(&d.model), chrono::Local::now().format("%Y-%m-%d_%H%M%S")));
+    std::fs::write(&undo, old).with_context(|| format!("save {}", undo.display()))?;
+    p.log(format!("Old sector 0 saved to {} (undo with: --cli restore-mbr <file> <disk> --yes)", undo.display()));
+    write_sector0(&d, &mbr, p)?;
+    Ok(format!("Partition table rebuilt with {} partition(s); old table saved to {}", found.len(), undo.display()))
+}
+
+/// Put back a sector 0 saved by `rebuild_table`.
+pub fn restore_mbr(d: DiskInfo, file: PathBuf, p: &Progress) -> Result<String> {
+    let b = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    if b.len() != 512 || b[510] != 0x55 && b[510] != 0 {
+        bail!("{} is not a saved 512-byte sector 0", file.display());
+    }
+    write_sector0(&d, &b, p)?;
+    Ok(format!("Sector 0 restored from {}", file.display()))
+}
+
+fn write_sector0(d: &DiskInfo, data: &[u8], p: &Progress) -> Result<()> {
+    let log = |s: String| p.log(s);
+    // In place: the old layout must not be deleted first, only sector 0 changes.
+    let mut ws = disk::open_write_in_place(d, &log)?;
+    let n = ws.disk.sector as usize;
+    let mut buf = AlignedBuf::new(n);
+    ws.disk.read_aligned(0, &mut buf)?; // keep the rest of a 4K sector intact
+    buf[..512].copy_from_slice(data);
+    ws.disk.write_aligned(0, &buf)?;
+    ws.disk.flush()?;
+    ws.disk.drop_cache();
+    let mut chk = AlignedBuf::new(n);
+    ws.disk.read_aligned(0, &mut chk)?;
+    if chk[..512] != data[..512] {
+        let _ = ws.finish(&log);
+        bail!("VERIFY FAILED: sector 0 did not keep the new data");
+    }
+    ws.finish(&log)?;
+    p.log("Sector 0 written and verified; the OS was asked to re-read the partition table".into());
+    Ok(())
+}
+
+/// ddrescue-style rescue of a failing card into a raw .img with a resumable map file.
+/// The card is only read.
+pub fn rescue_card(d: DiskInfo, out: PathBuf, p: &Progress) -> Result<String> {
+    if let Some(parent) = out.parent() {
+        if disk::disk_of_path(parent).as_deref() == Some(d.id.as_str()) {
+            bail!("the rescue image cannot be saved onto the card being rescued");
+        }
+    }
+    // A new rescue needs room for the whole card (a resumed one already has its file).
+    let have = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if let Some(free) = crate::util::free_space(&out) {
+        if free + have < d.size {
+            bail!("not enough space: the rescue image needs {} but only {} is free there", human(d.size), human(free + have));
+        }
+    }
+    let mut dev = disk::open_read(&d)?;
+    p.phase("Rescuing card (pass 1: copy, pass 2: scrape)", d.size);
+    let log = |s: String| p.log(s);
+    let mut tick = |m: &crate::rescuemap::Map| {
+        use crate::rescuemap::St;
+        p.done.store(d.size - m.total(St::NonTried) - if m.pass >= 2 { m.total(St::NonTrimmed) } else { 0 }, Relaxed);
+        !p.cancel.load(Relaxed)
+    };
+    let m = crate::rescuemap::rescue(&mut dev, &out, 2, crate::rescuemap::Hooks { tick: &mut tick, log: &log })?;
+    use crate::rescuemap::St;
+    let bad = m.total(St::Bad);
+    let areas = m.r.iter().filter(|x| x.2 == St::Bad).count();
+    for &(s, l, _) in m.r.iter().filter(|x| x.2 == St::Bad).take(20) {
+        p.log(format!("  unreadable: bytes {s}..{} (sectors {}..{})", s + l, s / 512, (s + l).div_ceil(512)));
+    }
+    p.log(format!("Map file: {}", crate::rescuemap::map_path(&out).display()));
+    Ok(if bad == 0 {
+        format!("Rescue complete: all {} read; image saved to {}", human(d.size), out.display())
+    } else {
+        format!("Rescue complete: {} unreadable in {areas} area(s) (stored as zeros); image saved to {}", human(bad), out.display())
+    })
+}
+
+/// Recover photos and videos by carving (read-only on the card).
+pub fn carve_card(d: DiskInfo, out: PathBuf, p: &Progress) -> Result<String> {
+    if disk::disk_of_path(&out).as_deref() == Some(d.id.as_str()) {
+        bail!("recovered files cannot be saved onto the card being scanned");
+    }
+    let mut dev = disk::open_read(&d)?;
+    p.phase("Scanning for photos and videos", d.size);
+    let mut last = 0usize;
+    let found = crate::carve::carve(&mut dev, &out, &mut |n, files| {
+        p.done.store(n, Relaxed);
+        if files > last {
+            last = files;
+            if files % 25 == 0 {
+                p.log(format!("{files} files recovered so far"));
+            }
+        }
+        !p.cancel.load(Relaxed)
+    })?;
+    let mut by: std::collections::BTreeMap<&str, (usize, u64)> = Default::default();
+    for c in &found {
+        let e = by.entry(c.ext).or_default();
+        e.0 += 1;
+        e.1 += c.len;
+    }
+    for (ext, (n, b)) in &by {
+        p.log(format!("  {ext}: {n} file(s), {}", human(*b)));
+    }
+    let stopped = if p.cancel.load(Relaxed) { " (stopped early)" } else { "" };
+    Ok(format!("{} file(s) recovered to {}{stopped}", found.len(), out.display()))
+}
+
+/// Check every FAT partition on a device; returns the summary text.
+pub fn fat_check_dev(dev: &mut dyn BlockDev, p: &Progress) -> Result<(String, Vec<(u64, crate::fatcheck::Report)>)> {
+    let t = partition::parse(dev)?;
+    let mut out = Vec::new();
+    for part in t.parts.iter().filter(|x| !x.container) {
+        let res = crate::fatcheck::check(dev, part.start, part.size).or_else(|_| crate::exfatcheck::check(dev, part.start));
+        match res {
+            Ok(r) => {
+                p.log(format!(
+                    "Partition {} ({}): {} files, {} folders, {} free of {}",
+                    part.num,
+                    r.kind,
+                    r.files,
+                    r.dirs,
+                    human(r.free * r.cluster_size),
+                    human(r.clusters * r.cluster_size)
+                ));
+                if r.issues.is_empty() {
+                    p.log("  no problems found".into());
+                }
+                for i in &r.issues {
+                    p.log(format!("  problem: {i}"));
+                }
+                for f in &r.fixes {
+                    p.log(format!("  can repair: {}", f.0));
+                }
+                out.push((part.start, r));
+            }
+            Err(_) => p.log(format!("Partition {}: not FAT/exFAT, skipped", part.num)),
+        }
+    }
+    let probs: usize = out.iter().map(|x| x.1.issues.len()).sum();
+    let fixes: usize = out.iter().map(|x| x.1.fixes.len()).sum();
+    let msg = match (out.len(), probs) {
+        (0, _) => "No FAT or exFAT filesystem found".to_string(),
+        (n, 0) => format!("{n} filesystem(s) checked: no problems"),
+        (n, k) => format!("{n} filesystem(s) checked: {k} problem(s), {fixes} can be repaired safely"),
+    };
+    Ok((msg, out))
+}
+
+/// Check FAT filesystems on a card; with `repair`, apply the safe repairs after
+/// saving every sector that will change to `undo_dir`.
+pub fn fat_check(d: DiskInfo, repair: bool, undo_dir: PathBuf, p: &Progress) -> Result<String> {
+    p.phase("Checking FAT filesystems", 0);
+    let mut dev = disk::open_read(&d)?;
+    let (msg, reports) = fat_check_dev(&mut dev, p)?;
+    let fixes: Vec<(String, u64, Vec<u8>)> = reports.into_iter().flat_map(|x| x.1.fixes).collect();
+    if !repair || fixes.is_empty() {
+        return Ok(msg);
+    }
+    // Undo file: for each fix, offset + original bytes.
+    std::fs::create_dir_all(&undo_dir)?;
+    let undo = undo_dir.join(format!("fat-repair-undo_{}_{}.bin", crate::util::sanitize_name(&d.model), chrono::Local::now().format("%Y-%m-%d_%H%M%S")));
+    let mut u = Vec::new();
+    for (_, off, data) in &fixes {
+        let mut old = vec![0u8; data.len()];
+        dev.read_at(*off, &mut old)?;
+        u.extend_from_slice(&off.to_le_bytes());
+        u.extend_from_slice(&(old.len() as u64).to_le_bytes());
+        u.extend_from_slice(&old);
+    }
+    std::fs::write(&undo, &u)?;
+    p.log(format!("Original sectors saved to {}", undo.display()));
+    drop(dev);
+    let log = |s: String| p.log(s);
+    let mut ws = disk::open_write_in_place(&d, &log)?;
+    let sec = ws.disk.sector;
+    for (what, off, data) in &fixes {
+        // read-modify-write whole sectors
+        let a = off / sec * sec;
+        let e = (off + data.len() as u64).next_multiple_of(sec);
+        let mut b = AlignedBuf::new((e - a) as usize);
+        ws.disk.read_aligned(a, &mut b)?;
+        b[(off - a) as usize..(off - a) as usize + data.len()].copy_from_slice(data);
+        ws.disk.write_aligned(a, &b)?;
+        p.log(format!("Repaired: {what}"));
+    }
+    ws.disk.flush()?;
+    ws.finish(&log)?;
+    let mut dev = disk::open_read(&d)?;
+    let (after, _) = fat_check_dev(&mut dev, p)?;
+    Ok(format!("{} repair(s) applied. Re-check: {after}", fixes.len()))
 }

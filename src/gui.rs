@@ -18,6 +18,7 @@ enum Tab {
     Backup,
     Restore,
     Diagnostics,
+    Recovery,
 }
 
 fn spawn_analysis(d: DiskInfo) -> Shared<Result<Analysis, String>> {
@@ -66,6 +67,7 @@ pub struct App {
     b_name_edited: bool,
     b_skip_free: bool,
     b_verify: bool,
+    b_rescue: bool,
     // restore
     r_image: Option<PathBuf>,
     r_meta: Option<ImageMeta>,
@@ -88,9 +90,18 @@ pub struct App {
     wtest: WTest,
     bench: Arc<Mutex<Option<crate::bench::BenchResult>>>,
     bench_disk: Option<String>,
+    lost: Arc<Mutex<Option<Vec<job::LostFs>>>>,
+    lost_disk: Option<String>,
     cap: Arc<Mutex<crate::capacity::CapMap>>,
     cap_disk: Option<String>,
     cap_confirm: Option<Confirm>,
+    fmt_confirm: Option<Confirm>,
+    rebuild_confirm: Option<Confirm>,
+    fatfix_confirm: Option<Confirm>,
+    fmt_label: String,
+    fmt_overwrite: bool,
+    /// None = what the SD spec uses for the card's size
+    fmt_kind: Option<crate::sdformat::FsKind>,
     // job
     job: Option<Arc<Progress>>,
     job_name: String,
@@ -159,6 +170,7 @@ impl App {
             b_name_edited: false,
             b_skip_free: true,
             b_verify: true,
+            b_rescue: false,
             r_image: None,
             r_meta: None,
             r_size: None,
@@ -178,9 +190,17 @@ impl App {
             wtest: WTest::Fake,
             bench: Arc::new(Mutex::new(None)),
             bench_disk: None,
+            lost: Arc::new(Mutex::new(None)),
+            lost_disk: None,
             cap: Arc::new(Mutex::new(Default::default())),
             cap_disk: None,
             cap_confirm: None,
+            fmt_confirm: None,
+            rebuild_confirm: None,
+            fatfix_confirm: None,
+            fmt_label: String::new(),
+            fmt_overwrite: false,
+            fmt_kind: None,
             job: None,
             job_name: String::new(),
             last: None,
@@ -193,6 +213,7 @@ impl App {
                 app.r_sel = app.disks.first().map(|d| d.path.clone());
             }
             Some("diagnostics") => app.tab = Tab::Diagnostics,
+            Some("recovery") => app.tab = Tab::Recovery,
             _ => {}
         }
         if let Some(f) = start.folder {
@@ -416,10 +437,184 @@ impl App {
         }
     }
 
+    fn recovery_tab(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        ui.label(RichText::new("Card").strong());
+        ui.add_enabled_ui(!busy, |ui| {
+            Self::disk_combo(ui, "rsel_rec", &self.disks, &mut self.d_sel);
+        });
+        let Some(d) = self.disk(&self.d_sel) else { return };
+        if self.d_analysed.as_deref() != Some(d.path.as_str()) {
+            self.d_analysed = Some(d.path.clone());
+            self.d_details = Some(disk::card_details(&d));
+            self.d_analysis = spawn_analysis(d.clone());
+        }
+        let protected = self.d_details.as_ref().is_some_and(|x| x.read_only == Some(true));
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Rescue image (failing card)").strong());
+        ui.label(
+            RichText::new(
+                "For a card that gives read errors. The card is only read. Pass 1 copies everything that reads easily and skips bad areas; pass 2 goes back for them sector by sector. The result is a raw .img the full size of the card, plus a .map file (GNU ddrescue format). If it stops, run it again with the same file name to continue.",
+            )
+            .small()
+            .weak(),
+        );
+        if ui.add_enabled(!busy, egui::Button::new("Rescue image…")).clicked() {
+            let name = format!("{}_rescue_{}.img", crate::util::sanitize_name(&d.model), chrono::Local::now().format("%Y-%m-%d"));
+            if let Some(out) = rfd::FileDialog::new().add_filter("Raw image", &["img"]).set_directory(&self.b_folder).set_file_name(&name).save_file() {
+                self.job_name = "Rescue image".into();
+                self.last = None;
+                let dd = d.clone();
+                self.job = Some(job::spawn(false, move |p| job::rescue_card(dd, out, p)));
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Check FAT / exFAT filesystem").strong());
+        ui.label(
+            RichText::new(
+                "Checks FAT12/16/32 and exFAT partitions: boot sector and its backup, both FAT copies (exFAT: the allocation bitmap), the directory tree (broken chains, loops, cross-linked files, wrong sizes), lost clusters and the free-space count. The check only reads. Repair fixes the safe metadata problems (boot sector, FAT copies, clean flag, free count) and saves the original sectors to an undo file first.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Check")).clicked() {
+                let dd = d.clone();
+                let dir = self.b_folder.clone();
+                self.job_name = "FAT check".into();
+                self.last = None;
+                self.job = Some(job::spawn(false, move |p| job::fat_check(dd, false, dir, p)));
+            }
+            if ui.add_enabled(!busy && !protected, egui::Button::new("Check and repair…")).clicked() {
+                self.fatfix_confirm = Some(Confirm { understood: false });
+            }
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Recover photos and videos (read-only)").strong());
+        ui.label(
+            RichText::new(
+                "Finds JPEG, PNG, MP4 and MOV files by their content, even after the card was formatted or its filesystem is damaged. Works for files stored in one piece, which is normal for cameras and phones. The card is only read; files are saved to a folder you choose.",
+            )
+            .small()
+            .weak(),
+        );
+        if ui.add_enabled(!busy, egui::Button::new("Recover photos and videos…")).clicked() {
+            if let Some(dir) = rfd::FileDialog::new().set_directory(&self.b_folder).set_title("Folder for recovered files").pick_folder() {
+                let out = dir.join(format!("recovered_{}", chrono::Local::now().format("%Y-%m-%d_%H%M%S")));
+                self.job_name = "Recover photos and videos".into();
+                self.last = None;
+                let dd = d.clone();
+                self.job = Some(job::spawn(false, move |p| job::carve_card(dd, out, p)));
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Find lost partitions (read-only)").strong());
+        ui.label(
+            RichText::new(
+                "Looks for FAT, exFAT, ext2/3/4 and swap filesystems that the partition table no longer lists, e.g. after an accidental repartition or a damaged table. Quick checks 1 MB-aligned starts; deep reads the whole card. Nothing is written.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.horizontal(|ui| {
+            for (deep, label) in [(false, "Quick scan"), (true, "Deep scan")] {
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    let out = Arc::new(Mutex::new(None));
+                    self.lost = out.clone();
+                    self.lost_disk = Some(d.path.clone());
+                    self.job_name = "Find lost partitions".into();
+                    self.last = None;
+                    let dd = d.clone();
+                    self.job = Some(job::spawn(false, move |p| job::find_lost(dd, deep, p, &out)));
+                }
+            }
+        });
+        if self.lost_disk.as_deref() == Some(d.path.as_str()) {
+            if let Some(found) = self.lost.lock().unwrap().as_ref() {
+                if found.is_empty() {
+                    ui.label("No filesystems found.");
+                }
+                egui::Grid::new("lost").num_columns(5).spacing([14.0, 4.0]).striped(true).show(ui, |ui| {
+                    for h in ["Type", "Start sector", "Size", "Label", "In table"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for x in found {
+                        ui.label(x.fs.kind);
+                        ui.label(RichText::new((x.fs.offset / 512).to_string()).monospace());
+                        ui.label(human(x.fs.size));
+                        ui.label(&x.fs.label);
+                        if x.in_table {
+                            ui.label("yes");
+                        } else {
+                            ui.label(RichText::new("missing").color(egui::Color32::from_rgb(220, 120, 30)).strong());
+                        }
+                        ui.end_row();
+                    }
+                });
+                if found.iter().any(|x| !x.in_table) {
+                    ui.add_space(4.0);
+                    let btn = ui.add_enabled(!busy && !protected, egui::Button::new("Rebuild partition table…"));
+                    if btn.clicked() {
+                        self.rebuild_confirm = Some(Confirm { understood: false });
+                    }
+                }
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Format (SD specification)").strong());
+        {
+            use crate::sdformat::FsKind;
+            let spec = FsKind::for_size(d.size);
+            ui.label(
+                RichText::new(format!(
+                    "Creates one {} partition laid out the way the SD Association's specification asks (aligned to the card's erase blocks), like the official SD Card Formatter. Quick format: old files become unreachable but are not overwritten.",
+                    spec.name()
+                ))
+                .small()
+                .weak(),
+            );
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Filesystem");
+                    let cur = self.fmt_kind.unwrap_or(spec);
+                    for k in [FsKind::Fat32, FsKind::ExFat] {
+                        let txt = if k == spec { format!("{} (recommended)", k.name()) } else { k.name().to_string() };
+                        if ui.radio(cur == k, txt).clicked() {
+                            self.fmt_kind = if k == spec { None } else { Some(k) };
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Label");
+                    ui.add(egui::TextEdit::singleline(&mut self.fmt_label).char_limit(11).desired_width(140.0));
+                });
+                ui.checkbox(&mut self.fmt_overwrite, format!(
+                    "Full erase first — overwrite every sector with zeros (old files can't be recovered; about {})",
+                    crate::util::human_duration(d.size as f64 / 20e6) // ~20 MB/s sustained write
+                ));
+            });
+            let btn = ui.add_enabled(!busy && !protected, egui::Button::new("Format card…"));
+            if protected {
+                btn.on_disabled_hover_text("The card is write-protected");
+            } else if btn.clicked() {
+                self.fmt_confirm = Some(Confirm { understood: false });
+            }
+        }
+    }
     fn pick_image(&mut self, p: PathBuf) {
         self.r_meta = image::load_meta(&p);
         self.r_size = self.r_meta.as_ref().map(|m| m.image_size).or_else(|| {
-            (!image::is_gzip(&p)).then(|| std::fs::metadata(&p).map(|m| m.len()).ok()).flatten()
+            if image::is_xz(&p) {
+                image::xz_uncompressed_size(&p)
+            } else {
+                (!image::is_gzip(&p)).then(|| std::fs::metadata(&p).map(|m| m.len()).ok()).flatten()
+            }
         });
         self.r_image = Some(p);
     }
@@ -436,6 +631,7 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Backup, RichText::new("  Backup  ").size(16.0));
                 ui.selectable_value(&mut self.tab, Tab::Restore, RichText::new("  Restore  ").size(16.0));
                 ui.selectable_value(&mut self.tab, Tab::Diagnostics, RichText::new("  Diagnostics  ").size(16.0));
+                ui.selectable_value(&mut self.tab, Tab::Recovery, RichText::new("  Recovery  ").size(16.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled(!busy, egui::Button::new("⟳ Refresh cards")).clicked() {
@@ -512,6 +708,8 @@ impl App {
         ui.add_enabled_ui(!busy, |ui| {
             ui.checkbox(&mut self.b_skip_free, "Skip free space — copy only used data (recommended)");
             ui.checkbox(&mut self.b_verify, "Verify image after backup");
+            ui.checkbox(&mut self.b_rescue, "Rescue mode — for a failing card: read around errors, store unreadable sectors as zeros")
+                .on_hover_text("Slower on damaged areas. The log and the .json sidecar list every unreadable range.");
             ui.add_space(4.0);
             egui::Grid::new("bout").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label("Save to folder");
@@ -544,7 +742,7 @@ impl App {
             ui.colored_label(AMBER, format!("{} already exists and will be replaced.", out.display()));
         }
         if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(17.0)).min_size(egui::vec2(180.0, 36.0))).clicked() {
-            let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify };
+            let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify, rescue: self.b_rescue };
             self.job_name = "Backup".into();
             self.last = None;
             self.job = Some(job::spawn(false, move |p| job::backup(opts, p)));
@@ -560,7 +758,7 @@ impl App {
                 ui.label(RichText::new(t).monospace());
                 if ui.button("Browse…").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Disk images", &["gz", "img"])
+                        .add_filter("Disk images", &["gz", "xz", "img"])
                         .set_directory(&self.b_folder)
                         .pick_file()
                     {
@@ -586,6 +784,11 @@ impl App {
             });
         } else if let Some(p) = &self.r_image {
             match self.r_size {
+                Some(s) if image::is_xz(p) => ui.label(format!(
+                    "xz-compressed image ({} file), {} when unpacked; it is unpacked while writing",
+                    human(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)),
+                    human(s)
+                )),
                 Some(s) => ui.label(format!("Raw image, {}", human(s))),
                 None => ui.label(format!(
                     "Compressed image without info file ({}); its full size is measured before writing.",
@@ -724,6 +927,167 @@ impl App {
         }
         if go || close {
             self.fake_confirm = None;
+        }
+    }
+
+    fn fmt_confirm_window(&mut self, ctx: &egui::Context) {
+        if self.fmt_confirm.is_none() {
+            return;
+        }
+        let Some(t) = self.disk(&self.d_sel) else {
+            self.fmt_confirm = None;
+            return;
+        };
+        let kind = self.fmt_kind.unwrap_or(crate::sdformat::FsKind::for_size(t.size));
+        let overwrite = self.fmt_overwrite;
+        let Some(c) = &mut self.fmt_confirm else { return };
+        let mut go = false;
+        let mut close = false;
+        egui::Window::new("Format card?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Everything on this card will be erased:").strong());
+                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.add_space(4.0);
+                ui.label(format!("A new partition table and an empty {} filesystem are written.", kind.name()));
+                if overwrite {
+                    ui.label("Every sector is overwritten with zeros first.");
+                }
+                ui.add_space(6.0);
+                ui.checkbox(&mut c.understood, "I understand — erase and format this card");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(c.understood, egui::Button::new(RichText::new("Erase and format").color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40)))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            let label = self.fmt_label.clone();
+            self.job_name = "Format".into();
+            self.last = None;
+            self.job = Some(job::spawn(false, move |p| job::format_card(t, kind, label, overwrite, p)));
+        }
+        if go || close {
+            self.fmt_confirm = None;
+        }
+    }
+
+    fn rebuild_confirm_window(&mut self, ctx: &egui::Context) {
+        if self.rebuild_confirm.is_none() {
+            return;
+        }
+        let Some(t) = self.disk(&self.d_sel) else {
+            self.rebuild_confirm = None;
+            return;
+        };
+        let found: Vec<crate::findpart::Found> = self.lost.lock().unwrap().iter().flatten().map(|x| x.fs.clone()).collect();
+        let preview = crate::findpart::build_mbr(&found, t.size, &[0u8; 512]);
+        let Some(c) = &mut self.rebuild_confirm else { return };
+        let mut go = false;
+        let mut close = false;
+        egui::Window::new("Rebuild partition table?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.add_space(4.0);
+                match &preview {
+                    Ok(m) => {
+                        ui.label("Sector 0 will be replaced by a new MBR listing:");
+                        for i in 0..4 {
+                            let e = &m[446 + i * 16..462 + i * 16];
+                            if e[4] != 0 {
+                                let s0 = u32::from_le_bytes(e[8..12].try_into().unwrap());
+                                let n = u32::from_le_bytes(e[12..16].try_into().unwrap());
+                                ui.label(RichText::new(format!("  #{}  type 0x{:02X}  start sector {s0}  {}", i + 1, e[4], human(n as u64 * 512))).monospace());
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "Filesystem data is not touched. The current sector 0 is saved to {} first, so this can be undone.",
+                                self.b_folder.display()
+                            ))
+                            .small(),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(RichText::new(format!("No table can be built: {e}")).color(AMBER));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.checkbox(&mut c.understood, "I understand — replace this card's partition table");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(c.understood && preview.is_ok(), egui::Button::new("Rebuild table")).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            let dir = self.b_folder.clone();
+            self.job_name = "Rebuild partition table".into();
+            self.last = None;
+            self.lost_disk = None;
+            self.job = Some(job::spawn(false, move |p| job::rebuild_table(t, found, dir, p)));
+        }
+        if go || close {
+            self.rebuild_confirm = None;
+        }
+    }
+
+    fn fatfix_confirm_window(&mut self, ctx: &egui::Context) {
+        if self.fatfix_confirm.is_none() {
+            return;
+        }
+        let Some(t) = self.disk(&self.d_sel) else {
+            self.fatfix_confirm = None;
+            return;
+        };
+        let Some(c) = &mut self.fatfix_confirm else { return };
+        let (mut go, mut close) = (false, false);
+        egui::Window::new("Repair FAT / exFAT filesystem?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.add_space(4.0);
+                ui.label("Only filesystem metadata is changed: the boot sector or its backup, the second FAT copy, the clean flag and the free-space count. File data is not touched.");
+                ui.label(RichText::new(format!("The original sectors are saved to {} first.", self.b_folder.display())).small());
+                ui.label(
+                    RichText::new("Lost or cross-linked clusters are only reported. Copy off anything important first.").color(AMBER),
+                );
+                ui.add_space(6.0);
+                ui.checkbox(&mut c.understood, "Repair this card's filesystem");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(c.understood, egui::Button::new("Repair")).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            let dir = self.b_folder.clone();
+            self.job_name = "FAT repair".into();
+            self.last = None;
+            self.job = Some(job::spawn(false, move |p| job::fat_check(t, true, dir, p)));
+        }
+        if go || close {
+            self.fatfix_confirm = None;
         }
     }
 
@@ -1016,11 +1380,15 @@ impl eframe::App for App {
                 Tab::Backup => self.backup_tab(ui),
                 Tab::Restore => self.restore_tab(ui),
                 Tab::Diagnostics => self.diagnostics_tab(ui),
+                Tab::Recovery => self.recovery_tab(ui),
             });
         });
         self.confirm_window(ctx);
         self.fake_confirm_window(ctx);
         self.cap_confirm_window(ctx);
+        self.fmt_confirm_window(ctx);
+        self.rebuild_confirm_window(ctx);
+        self.fatfix_confirm_window(ctx);
         let analysing = (self.analysis.lock().unwrap().is_none() && self.analysed.is_some())
             || (self.d_analysis.lock().unwrap().is_none() && self.d_analysed.is_some());
         if self.job.is_some() || analysing {
@@ -1058,7 +1426,8 @@ pub fn run(start: Start) -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("SD Card Utility")
             .with_inner_size([920.0, 680.0])
-            .with_min_inner_size([640.0, 480.0]),
+            .with_min_inner_size([640.0, 480.0])
+            .with_icon(egui::IconData { rgba: include_bytes!("../res/icon128.rgba").to_vec(), width: 128, height: 128 }),
         ..Default::default()
     };
     eframe::run_native("SD Card Utility", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, start)))))

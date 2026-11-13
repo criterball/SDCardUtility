@@ -6,12 +6,19 @@ mod cli;
 mod device;
 mod disk;
 mod capacity;
+mod carve;
 mod fakecheck;
+mod exfatcheck;
+mod fatcheck;
+mod findpart;
 mod fs;
 mod gui;
 mod image;
 mod job;
 mod partition;
+mod rescue;
+mod rescuemap;
+mod sdformat;
 mod util;
 
 fn main() {
