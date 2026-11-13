@@ -46,7 +46,7 @@ cargo test --release --features dev-unelevated
 
 ## Linux / macOS
 The same source builds natively (`cargo build --release`) on Linux (needs `libgtk-3-dev` for file dialogs) and on macOS.
-`.github/workflows/build.yml` builds all three on GitHub Actions.
+`ci/github-build.yml` is a GitHub Actions workflow that builds all three. Copy it to `.github/workflows/` to enable it.
 - Linux: run with root rights. The app offers a "Restart with administrator rights" button (pkexec). Devices are `/dev/sdX` and `/dev/mmcblkN`.
 - macOS: the same button uses the standard admin prompt. Devices are `/dev/rdiskN`; volumes are unmounted with `diskutil`.
 
