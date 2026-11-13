@@ -6,6 +6,7 @@ use anyhow::Result;
 
 pub struct Fat {
     base: u64,
+    #[allow(dead_code)]
     bps: u64,
     cluster: u64,
     bits: u32,

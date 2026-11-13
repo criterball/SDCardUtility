@@ -84,6 +84,13 @@ pub struct App {
     fake: Arc<Mutex<crate::fakecheck::FakeMap>>,
     fake_disk: Option<String>,
     fake_confirm: Option<Confirm>,
+    /// Which non-destructive write test the confirm window is for.
+    wtest: WTest,
+    bench: Arc<Mutex<Option<crate::bench::BenchResult>>>,
+    bench_disk: Option<String>,
+    cap: Arc<Mutex<crate::capacity::CapMap>>,
+    cap_disk: Option<String>,
+    cap_confirm: Option<Confirm>,
     // job
     job: Option<Arc<Progress>>,
     job_name: String,
@@ -168,6 +175,12 @@ impl App {
             fake: Arc::new(Mutex::new(Default::default())),
             fake_disk: None,
             fake_confirm: None,
+            wtest: WTest::Fake,
+            bench: Arc::new(Mutex::new(None)),
+            bench_disk: None,
+            cap: Arc::new(Mutex::new(Default::default())),
+            cap_disk: None,
+            cap_confirm: None,
             job: None,
             job_name: String::new(),
             last: None,
@@ -298,10 +311,30 @@ impl App {
         if protected {
             btn.on_disabled_hover_text("The card is write-protected");
         } else if btn.clicked() {
+            self.wtest = WTest::Fake;
             self.fake_confirm = Some(Confirm { understood: false });
         }
         if self.fake_disk.as_deref() == Some(d.path.as_str()) {
             draw_fake_map(ui, &self.fake.lock().unwrap());
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "The full capacity test writes every sector and reads it all back. It catches every kind of fake and \
+                 measures real write and read speed, but it ERASES the card and takes a while (roughly {} for this card).",
+                crate::capacity::estimate(d.size)
+            ))
+            .small()
+            .weak(),
+        );
+        let btn = ui.add_enabled(!busy && !protected, egui::Button::new("Full capacity test (erases card)…"));
+        if protected {
+            btn.on_disabled_hover_text("The card is write-protected");
+        } else if btn.clicked() {
+            self.cap_confirm = Some(Confirm { understood: false });
+        }
+        if self.cap_disk.as_deref() == Some(d.path.as_str()) {
+            draw_cap_map(ui, &self.cap.lock().unwrap());
         }
         ui.add_space(6.0);
         ui.separator();
@@ -356,6 +389,30 @@ impl App {
         }
         if self.scan_disk.as_deref() == Some(d.path.as_str()) {
             draw_scan_map(ui, &self.scan.lock().unwrap());
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Speed benchmark").strong());
+        ui.label(
+            RichText::new(
+                "Measures sequential and random 4K read/write speed and rates the card against the SD speed classes \
+                 (C10, U1/U3, V30…) and app classes (A1/A2). Uses a 256 MB area in the middle of the card, which is saved \
+                 first and put back afterwards.",
+            )
+            .small()
+            .weak(),
+        );
+        let btn = ui.add_enabled(!busy && !protected, egui::Button::new("Run benchmark…"));
+        if protected {
+            btn.on_disabled_hover_text("The card is write-protected");
+        } else if btn.clicked() {
+            self.wtest = WTest::Bench;
+            self.fake_confirm = Some(Confirm { understood: false });
+        }
+        if self.bench_disk.as_deref() == Some(d.path.as_str()) {
+            if let Some(r) = *self.bench.lock().unwrap() {
+                show_bench(ui, &r);
+            }
         }
     }
 
@@ -615,6 +672,10 @@ impl App {
         let Some(c) = &mut self.fake_confirm else { return };
         let mut go = false;
         let mut close = false;
+        let (what, button) = match self.wtest {
+            WTest::Fake => ("about 64 MB of test data is written", "Start fake check"),
+            WTest::Bench => ("a 256 MB test area is saved, overwritten during the benchmark", "Start benchmark"),
+        };
         egui::Window::new("Write-test this card?")
             .collapsible(false)
             .resizable(false)
@@ -622,10 +683,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(RichText::new(t.label()).monospace().color(AMBER));
                 ui.add_space(4.0);
-                ui.label(
-                    "The card's volumes are dismounted, about 64 MB of test data is written, and the original data \
-                     is put back afterwards.",
-                );
+                ui.label(format!("The card's volumes are dismounted, {what}, and the original data is put back afterwards."));
                 ui.label(
                     RichText::new(
                         "On a genuine card nothing is lost. On a fake card, files may already be damaged, and pulling the \
@@ -637,7 +695,7 @@ impl App {
                 ui.checkbox(&mut c.understood, "I have a backup, or nothing on this card matters");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(c.understood, egui::Button::new("Start fake check")).clicked() {
+                    if ui.add_enabled(c.understood, egui::Button::new(button)).clicked() {
                         go = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -646,15 +704,78 @@ impl App {
                 });
             });
         if go {
-            let map = Arc::new(Mutex::new(crate::fakecheck::FakeMap::default()));
-            self.fake = map.clone();
-            self.fake_disk = Some(t.path.clone());
-            self.job_name = "Fake check".into();
             self.last = None;
-            self.job = Some(job::spawn(false, move |p| crate::fakecheck::fake_check(t, p, &map)));
+            match self.wtest {
+                WTest::Fake => {
+                    let map = Arc::new(Mutex::new(crate::fakecheck::FakeMap::default()));
+                    self.fake = map.clone();
+                    self.fake_disk = Some(t.path.clone());
+                    self.job_name = "Fake check".into();
+                    self.job = Some(job::spawn(false, move |p| crate::fakecheck::fake_check(t, p, &map)));
+                }
+                WTest::Bench => {
+                    let out = Arc::new(Mutex::new(None));
+                    self.bench = out.clone();
+                    self.bench_disk = Some(t.path.clone());
+                    self.job_name = "Benchmark".into();
+                    self.job = Some(job::spawn(false, move |p| crate::bench::benchmark(t, p, &out)));
+                }
+            }
         }
         if go || close {
             self.fake_confirm = None;
+        }
+    }
+
+    fn cap_confirm_window(&mut self, ctx: &egui::Context) {
+        if self.cap_confirm.is_none() {
+            return;
+        }
+        let Some(t) = self.disk(&self.d_sel) else {
+            self.cap_confirm = None;
+            return;
+        };
+        let Some(c) = &mut self.cap_confirm else { return };
+        let mut go = false;
+        let mut close = false;
+        egui::Window::new("Erase card and test its full capacity?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Everything on this card will be permanently erased:").strong());
+                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "Every sector is written with a test pattern, then read back and checked. Estimated time: {}. \
+                     The card is left blank and must be formatted afterwards.",
+                    crate::capacity::estimate(t.size)
+                ));
+                ui.add_space(6.0);
+                ui.checkbox(&mut c.understood, "I understand — erase this card and test it");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(c.understood, egui::Button::new(RichText::new("Erase and test").color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40)))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            let map = Arc::new(Mutex::new(crate::capacity::CapMap::default()));
+            self.cap = map.clone();
+            self.cap_disk = Some(t.path.clone());
+            self.job_name = "Capacity test".into();
+            self.last = None;
+            self.job = Some(job::spawn(false, move |p| crate::capacity::capacity_test(t, p, &map)));
+        }
+        if go || close {
+            self.cap_confirm = None;
         }
     }
 
@@ -711,6 +832,37 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum WTest {
+    Fake,
+    Bench,
+}
+
+fn show_bench(ui: &mut egui::Ui, r: &crate::bench::BenchResult) {
+    use crate::bench::{app_class, speed_class};
+    let mbps = |b: f64| if b > 0.0 { format!("{:.1} MB/s", b / 1e6) } else { "…".into() };
+    let iops = |x: f64| if x > 0.0 { format!("{x:.0} IOPS  ({:.2} MB/s)", x * 4096.0 / 1e6) } else { "…".into() };
+    egui::Grid::new("bench").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+        ui.label("Sequential read");
+        ui.label(mbps(r.seq_read));
+        ui.end_row();
+        ui.label("Sequential write");
+        ui.label(mbps(r.seq_write));
+        ui.end_row();
+        ui.label("Random 4K read");
+        ui.label(iops(r.rand_read));
+        ui.end_row();
+        ui.label("Random 4K write");
+        ui.label(iops(r.rand_write));
+        ui.end_row();
+        if r.rand_write > 0.0 {
+            ui.label("Meets");
+            ui.label(RichText::new(format!("{}  ·  {}", speed_class(r.seq_write), app_class(r))).strong());
+            ui.end_row();
+        }
+    });
+}
+
 /// One cell per fake-check test area, left = start of card, right = end.
 fn draw_fake_map(ui: &mut egui::Ui, m: &crate::fakecheck::FakeMap) {
     use crate::fakecheck::AreaState::*;
@@ -736,6 +888,43 @@ fn draw_fake_map(ui: &mut egui::Ui, m: &crate::fakecheck::FakeMap) {
         ui.colored_label(GREEN, RichText::new("■ kept data").small());
         ui.colored_label(AMBER, RichText::new("■ wrapped onto lower area").small());
         ui.colored_label(RED, RichText::new("■ data lost / error").small());
+    });
+}
+
+/// 40 x 10 grid; each cell is 1/400 of the card.
+fn draw_cap_map(ui: &mut egui::Ui, m: &crate::capacity::CapMap) {
+    if m.cells.is_empty() {
+        return;
+    }
+    let cols = 40;
+    let rows = m.cells.len().div_ceil(cols);
+    let w = ui.available_width().min(640.0);
+    let cw = w / cols as f32;
+    let ch = 12.0;
+    let (resp, painter) = ui.allocate_painter(egui::vec2(w, ch * rows as f32), egui::Sense::hover());
+    let o = resp.rect.min;
+    for (i, c) in m.cells.iter().enumerate() {
+        let (r, col) = (i / cols, i % cols);
+        let rect = egui::Rect::from_min_size(o + egui::vec2(col as f32 * cw, r as f32 * ch), egui::vec2(cw - 1.5, ch - 1.5));
+        let color = if c.lost + c.errors > 0 {
+            RED
+        } else if c.overwritten > 0 {
+            AMBER
+        } else if c.checked >= c.bytes && c.bytes > 0 {
+            GREEN
+        } else if c.written >= c.bytes {
+            Color32::from_gray(110)
+        } else {
+            Color32::from_gray(60)
+        };
+        painter.rect_filled(rect, 1.5, color);
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(GREEN, "■ verified");
+        ui.colored_label(AMBER, "■ overwritten by a wrapped write");
+        ui.colored_label(RED, "■ data lost / unreadable");
+        ui.colored_label(Color32::from_gray(110), "■ written");
+        ui.colored_label(Color32::from_gray(60), "■ not yet");
     });
 }
 
@@ -831,6 +1020,7 @@ impl eframe::App for App {
         });
         self.confirm_window(ctx);
         self.fake_confirm_window(ctx);
+        self.cap_confirm_window(ctx);
         let analysing = (self.analysis.lock().unwrap().is_none() && self.analysed.is_some())
             || (self.d_analysis.lock().unwrap().is_none() && self.d_analysed.is_some());
         if self.job.is_some() || analysing {

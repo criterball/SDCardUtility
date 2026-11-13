@@ -252,6 +252,7 @@ pub fn gpt_relocate_backup(lba1: &[u8], entries: &[u8], disk_size: u64) -> Optio
 }
 
 /// Update an MBR partition entry's sector count (used when expanding a partition).
+#[allow(dead_code)] // for v0.4 expand
 pub fn mbr_set_size(mbr: &mut [u8], index: usize, sectors: u32) {
     let o = 446 + index * 16 + 12;
     mbr[o..o + 4].copy_from_slice(&sectors.to_le_bytes());

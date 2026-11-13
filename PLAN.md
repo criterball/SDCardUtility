@@ -10,23 +10,32 @@ Created 2026-11-13. A portable Win32 GUI app that backs up and restores SD / mic
 | Larger target cards | Ask each time: a checkbox to grow the last partition and its filesystem to fill the card |
 | Interface | Win32 GUI window |
 
-## Tech
-- C/C++17, built with the portable MinGW (`tools\mingw64`, GCC 16.2), statically linked into one `.exe`.
-- zlib, vendored as source, for gzip.
-- Manifest set to `requireAdministrator`, needed for raw access to `\\.\PhysicalDriveN`.
-- ext4 shrink/grow: first try compiling e2fsprogs (`e2fsck`, `resize2fs`) with MinGW. They are proven correct, so the app can't corrupt a filesystem through its own resize bugs. If that fails, fall back to our own resize code. Either way, resizing **only ever touches the backup image or the restored target, never the source card**.
+## Tech (as built)
+The original C++/MinGW plan was replaced by **Rust** so one code base runs on Windows, Linux and macOS.
+- Rust + egui/eframe GUI, `rfd` file dialogs, `flate2` (zlib-rs) gzip, `sha2`, `serde_json` sidecars.
+- Windows: manifest embedded by `build.rs` sets `requireAdministrator`. `--features dev-unelevated` skips it for tests.
+- Portable toolchain: `. .\env.ps1` (Rust under `%TOOLS_ROOT%\tools`). Tests: `cargo test --release --features dev-unelevated`.
+- CI: `ci/github-build.yml` builds and tests Windows (MSVC), Linux and macOS (arm64).
+- Resize (v0.4) will use our own ext4 code, working only on the backup image or the restored target, never on the source card.
 
 ## Architecture
 ```
 src/
-  main.cpp          GUI (backup/restore tabs, progress, log)
-  disk.cpp/.h       enumerate removable disks (SetupDi/IOCTL), lock/dismount volumes, raw read/write
-  partition.cpp/.h  MBR + GPT parse/rewrite
-  ext4.cpp/.h       read-only ext4: superblock, block-group bitmaps, read /etc/os-release
-  fat.cpp/.h        FAT32 used-cluster map + volume label
-  imagefmt.cpp/.h   gzip reader/writer (zlib) with streaming
-  shrink.cpp/.h     resize pipeline (e2fsprogs or our own)
-  jobs.cpp/.h       backup/restore worker thread, progress, cancel, SHA-256
+  main.rs        entry: GUI, or `--cli <command>`
+  gui.rs         Backup / Restore / Diagnostics tabs, confirm dialogs, maps
+  cli.rs         list | analyze | backup | restore | scan | fakecheck | captest | bench
+  job.rs         Progress + worker threads; backup, restore, surface scan
+  analyze.rs     partition + filesystem analysis, used-data map, OS naming
+  partition.rs   MBR (incl. logical) and GPT parse/rewrite
+  fs/ext4.rs     read-only ext4: superblock, group bitmaps, journal state, os-release
+  fs/fat.rs      FAT12/16/32 used-cluster map, label
+  image.rs       gzip streaming, sidecar, hashing
+  device.rs      RawDisk / FileDev block I/O (aligned, unbuffered)
+  disk/          per-OS enumeration, lock/dismount, open_write / open_write_in_place
+  fakecheck.rs   quick non-destructive fake-capacity check; shared pattern + SectorIo trait
+  capacity.rs    full destructive capacity test (H2testw/f3 style)
+  bench.rs       non-destructive speed benchmark + speed/app class rating
+  util.rs        aligned buffers, ranges, formatting
 ```
 
 ## Backup flow
@@ -44,11 +53,10 @@ src/
 4. If the **Expand** checkbox is ticked and there is spare space: grow the last partition, then the ext4 filesystem.
 
 ## Milestones
-1. Skeleton GUI, list cards, full raw backup to `.img.gz`.
-2. Restore and verify.
-3. FAT/ext4 readers: auto-naming and used-blocks-only backup.
-4. Shrink (backup) and expand (restore).
-5. Polish: speed and time remaining, logs, error handling, edge cases (GPT, NOOBS/multi-partition, exFAT camera cards).
+- **v0.1** (done): list cards, backup to `.img.gz` (used blocks only, auto-naming), restore + verify, GPT backup header fix-up.
+- **v0.2 Diagnostics** (done): card info, surface scan, quick fake check, full capacity test, speed benchmark.
+- **v0.3 Recovery**: rescue imaging (ddrescue style), lost-partition recovery, FAT repair, file carving, SD-spec formatting.
+- **v0.4 Resize**: ext4 shrink for smaller cards, expand on restore, `.img.xz` input.
 
 ## Testing
 - Unit tests use synthetic disk images made in `temp` (no hardware needed).

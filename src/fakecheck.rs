@@ -24,8 +24,8 @@ use anyhow::{bail, Result};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Mutex;
 
-const MAGIC: &[u8; 8] = b"SDCUFAKE";
-const BLK: usize = 512;
+pub(crate) const MAGIC: &[u8; 8] = b"SDCUFAKE";
+pub(crate) const BLK: usize = 512;
 const MAX_SAMPLE: u64 = 256 << 10;
 const TARGET_AREAS: u64 = 256;
 
@@ -97,7 +97,7 @@ pub fn plan(size: u64, sector: u64) -> Result<(Vec<u64>, usize)> {
     Ok((v, len as usize))
 }
 
-fn xorshift(mut x: u64) -> u64 {
+pub(crate) fn xorshift(mut x: u64) -> u64 {
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
@@ -105,7 +105,7 @@ fn xorshift(mut x: u64) -> u64 {
 }
 
 /// Fill one 512-byte block with the pattern for absolute byte offset `off`.
-fn pattern_block(b: &mut [u8], nonce: u64, off: u64) {
+pub(crate) fn pattern_block(b: &mut [u8], nonce: u64, off: u64) {
     b[0..8].copy_from_slice(MAGIC);
     b[8..16].copy_from_slice(&nonce.to_le_bytes());
     b[16..24].copy_from_slice(&off.to_le_bytes());
@@ -116,7 +116,7 @@ fn pattern_block(b: &mut [u8], nonce: u64, off: u64) {
     }
 }
 
-fn fill_pattern(buf: &mut [u8], nonce: u64, base: u64) {
+pub(crate) fn fill_pattern(buf: &mut [u8], nonce: u64, base: u64) {
     for (k, b) in buf.chunks_exact_mut(BLK).enumerate() {
         pattern_block(b, nonce, base + (k * BLK) as u64);
     }
@@ -134,6 +134,23 @@ fn block_owner(b: &[u8], nonce: u64, offs: &[u64], len: usize, scratch: &mut [u8
     }
     pattern_block(scratch, nonce, o);
     (b == &scratch[..]).then_some(j)
+}
+
+/// Per-run random value stamped into every pattern block, so data from an earlier run never counts.
+pub(crate) fn new_nonce() -> u64 {
+    xorshift(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1)
+}
+
+/// Refuse write tests on write-protected or changed/removed cards.
+pub(crate) fn check_writable(d: &DiskInfo) -> Result<()> {
+    if disk::card_details(d).read_only == Some(true) {
+        bail!("the card is write-protected, so it can't be write-tested");
+    }
+    let now = disk::list_disks()?;
+    if !now.iter().any(|x| x.path == d.path && x.size == d.size) {
+        bail!("card changed or was removed — refresh and select it again");
+    }
+    Ok(())
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -158,9 +175,7 @@ pub fn run_check(io: &mut dyn SectorIo, p: &Progress, map: &Mutex<FakeMap>) -> R
         m.size = size;
         m.areas = offs.iter().map(|&o| (o, AreaState::Pending)).collect();
     }
-    let nonce = xorshift(
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1,
-    );
+    let nonce = new_nonce();
     let total = (n * len) as u64;
     p.log(format!("{n} test areas of {} each, spaced over {}", human(len as u64), human(size)));
 
@@ -336,13 +351,7 @@ fn verdict(offs: &[u64], len: usize, state: &[AreaState], size: u64, warn: Strin
 
 /// Job entry point: dismount, run the check, release the card.
 pub fn fake_check(d: DiskInfo, p: &Progress, map: &Mutex<FakeMap>) -> Result<String> {
-    if disk::card_details(&d).read_only == Some(true) {
-        bail!("the card is write-protected, so it can't be write-tested");
-    }
-    let now = disk::list_disks()?;
-    if !now.iter().any(|x| x.path == d.path && x.size == d.size) {
-        bail!("card changed or was removed — refresh and select it again");
-    }
+    check_writable(&d)?;
     p.phase("Preparing card", 0);
     let log = |s: String| p.log(s);
     let mut ws = disk::open_write_in_place(&d, &log)?;
@@ -357,18 +366,20 @@ pub fn fake_check(d: DiskInfo, p: &Progress, map: &Mutex<FakeMap>) -> Result<Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// In-memory card. `real` bytes of flash; addresses >= real either wrap (mod real) or
     /// are discarded (reads return zeros).
-    struct MemCard {
-        data: Vec<u8>,
-        reported: u64,
-        wrap: bool,
+    pub(crate) struct MemCard {
+        pub data: Vec<u8>,
+        pub reported: u64,
+        pub wrap: bool,
+        /// Bytes that read back flipped (failing flash cells).
+        pub corrupt: Vec<u64>,
     }
     impl MemCard {
-        fn new(real: usize, reported: u64, wrap: bool) -> Self {
+        pub(crate) fn new(real: usize, reported: u64, wrap: bool) -> Self {
             let mut x = 0x1234_5678u64;
             let data = (0..real)
                 .map(|_| {
@@ -376,7 +387,7 @@ mod tests {
                     x as u8
                 })
                 .collect();
-            Self { data, reported, wrap }
+            Self { data, reported, wrap, corrupt: Vec::new() }
         }
         fn map(&self, off: u64) -> Option<usize> {
             let r = self.data.len() as u64;
@@ -398,7 +409,8 @@ mod tests {
         }
         fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
             for (k, b) in buf.iter_mut().enumerate() {
-                *b = self.map(off + k as u64).map(|i| self.data[i]).unwrap_or(0);
+                let a = off + k as u64;
+                *b = self.map(a).map(|i| self.data[i]).unwrap_or(0) ^ if self.corrupt.contains(&a) { 0xFF } else { 0 };
             }
             Ok(())
         }

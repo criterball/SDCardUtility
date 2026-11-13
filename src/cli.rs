@@ -188,7 +188,47 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
             say!(format!("areas: {line}"));
             say!(r?);
         }
-        _ => bail!("commands: list | analyze | backup | restore | scan | fakecheck"),
+        Some("bench") => {
+            let d = find_disk(a.get(1).ok_or_else(|| anyhow::anyhow!("bench <disk> --yes-write"))?)?;
+            if !has("--yes-write") {
+                bail!("bench writes to a test area (and restores it): pass --yes-write to confirm");
+            }
+            let res = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let p = job::spawn(true, move |p| crate::bench::benchmark(d, p, &res));
+            let m = wait(&p, out)?;
+            say!(m);
+        }
+        Some("captest") => {
+            let d = find_disk(a.get(1).ok_or_else(|| anyhow::anyhow!("captest <disk> --yes-erase"))?)?;
+            if !has("--yes-erase") {
+                bail!("captest erases the whole card: pass --yes-erase to confirm");
+            }
+            let map = std::sync::Arc::new(std::sync::Mutex::new(crate::capacity::CapMap::default()));
+            let m2 = map.clone();
+            let p = job::spawn(true, move |p| crate::capacity::capacity_test(d, p, &m2));
+            let r = wait(&p, out);
+            let m = map.lock().unwrap();
+            let line: String = m
+                .cells
+                .iter()
+                .map(|c| {
+                    if c.lost + c.errors > 0 {
+                        'X'
+                    } else if c.overwritten > 0 {
+                        'A'
+                    } else if c.checked >= c.bytes && c.bytes > 0 {
+                        '.'
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            for row in line.as_bytes().chunks(40) {
+                say!(format!("map: {}", String::from_utf8_lossy(row)));
+            }
+            say!(r?);
+        }
+        _ => bail!("commands: list | analyze | backup | restore | scan | fakecheck | captest | bench"),
     }
     Ok(())
 }

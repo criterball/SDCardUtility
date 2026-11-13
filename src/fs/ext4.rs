@@ -21,6 +21,7 @@ pub struct Group {
     pub inode_bitmap: u64,
     pub inode_table: u64,
     pub flags: u16,
+    #[allow(dead_code)] // for v0.4 shrink
     pub free_blocks: u32,
 }
 
@@ -36,6 +37,7 @@ pub struct Ext4 {
     pub incompat: u32,
     pub ro_compat: u32,
     pub reserved_gdt: u64,
+    #[allow(dead_code)] // for v0.4 shrink
     pub free_blocks: u64,
     pub label: String,
     pub version: &'static str,

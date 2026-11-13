@@ -239,7 +239,7 @@ pub fn open_write(d: &DiskInfo, clear_layout: bool, log: &dyn Fn(String)) -> Res
 pub fn finish(disk: &RawDisk, g: Guard, log: &dyn Fn(String)) -> Result<()> {
     drop(g);
     match ioctl(&disk.f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []) {
-        Ok(_) => log("Windows re-read the new partition table".into()),
+        Ok(_) => log("Windows re-read the partition table".into()),
         Err(e) => log(format!("Note: partition rescan failed ({e}); re-insert the card")),
     }
     Ok(())

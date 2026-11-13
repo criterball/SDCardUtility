@@ -36,7 +36,9 @@ The Backup tab analyses the card, detects the OS and shows how much data will re
 ## Diagnostics
 - Card info: exact size, write-protect state, reader details, and card ID registers (Linux native slots).
 - Read-only surface scan with a speed map and bad-sector list.
-- **Quick fake check**: writes a pattern to about 256 areas spread over the card (~64 MB), reads it back, then puts the original data back and checks it. It catches cards whose writes past the real capacity are discarded or wrap around onto lower addresses, and estimates the real capacity. Fakes that wrap at an unusual size can slip through, which the full capacity test (planned) will catch.
+- **Quick fake check**: writes a pattern to about 256 areas spread over the card (~64 MB), reads it back, then puts the original data back and checks it. It catches cards whose writes past the real capacity are discarded or wrap around onto lower addresses, and estimates the real capacity. Fakes that wrap at an unusual size can slip through, which the full capacity test catches.
+- **Speed benchmark**: sequential and random 4K read/write at queue depth 1, rated against the SD speed classes (C2–C10, U1/U3, V6–V90) and app classes (A1/A2). It uses a 256 MB area that is saved first and put back afterwards.
+- **Full capacity test** (erases the card): writes every sector with an address-stamped pattern, reads it all back, and reports the real capacity, wrapped or lost data, and sustained write/read speed, with a map of the card. The card is left blank for formatting.
 
 ## Not yet implemented
 - Shrinking ext4 so an image fits a smaller card (planned).
@@ -70,5 +72,7 @@ SDCardUtility --cli backup  <disk> <out.img.gz> [--full] [--no-verify]
 SDCardUtility --cli restore <image> <disk> --yes-erase [--no-verify]
 SDCardUtility --cli scan <disk> [--seconds N]
 SDCardUtility --cli fakecheck <disk> --yes-write
+SDCardUtility --cli captest <disk> --yes-erase
+SDCardUtility --cli bench <disk> --yes-write
    add --log <file> to save output
 ```

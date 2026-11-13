@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analyze;
+mod bench;
 mod cli;
 mod device;
 mod disk;
+mod capacity;
 mod fakecheck;
 mod fs;
 mod gui;
