@@ -12,6 +12,13 @@ Back up and restore SD / microSD cards. The app understands Raspberry Pi cards. 
 
 Windows downloads are on the [Releases](../../releases) page.
 
+## Screenshots
+| Backup | Restore |
+| --- | --- |
+| ![Backup tab](docs/screenshot-backup.png) | ![Restore tab](docs/screenshot-restore.png) |
+
+The Backup tab analyses the card, detects the OS and shows how much data will really be copied. This card wasn't shut down cleanly, so its Linux partition is copied in full for safety.
+
 ## Features
 - Lists only removable SD/USB card readers. System and internal disks are never shown.
 - **Backup → `.img.gz`.** The source card is opened **read-only** and is never modified.

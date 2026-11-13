@@ -21,7 +21,7 @@ fn main() {
         }
         std::process::exit(cli::run(args[1..].to_vec()));
     }
-    if let Err(e) = gui::run() {
+    if let Err(e) = gui::run(gui::Start::from_args(&args)) {
         eprintln!("GUI error: {e}");
     }
 }

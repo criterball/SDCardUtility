@@ -62,8 +62,33 @@ fn default_folder() -> PathBuf {
     if docs.is_dir() { docs } else { home }
 }
 
+/// Optional start-up state (used for documentation screenshots):
+/// `--tab restore` and `--image <file>`.
+#[derive(Default, Clone)]
+pub struct Start {
+    pub restore_tab: bool,
+    pub image: Option<PathBuf>,
+    pub folder: Option<PathBuf>,
+}
+
+impl Start {
+    pub fn from_args(args: &[String]) -> Self {
+        let mut s = Start::default();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--tab" => s.restore_tab = it.next().is_some_and(|t| t == "restore"),
+                "--image" => s.image = it.next().map(PathBuf::from),
+                "--folder" => s.folder = it.next().map(PathBuf::from),
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, start: Start) -> Self {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 7.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -101,6 +126,16 @@ impl App {
             log: vec![],
         };
         app.refresh();
+        if start.restore_tab {
+            app.tab = Tab::Restore;
+            app.r_sel = app.disks.first().map(|d| d.path.clone());
+        }
+        if let Some(f) = start.folder {
+            app.b_folder = f;
+        }
+        if let Some(p) = start.image {
+            app.pick_image(p);
+        }
         app
     }
 
@@ -514,7 +549,7 @@ fn relaunch_elevated() {
     }
 }
 
-pub fn run() -> eframe::Result<()> {
+pub fn run(start: Start) -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SD Card Utility")
@@ -522,5 +557,5 @@ pub fn run() -> eframe::Result<()> {
             .with_min_inner_size([640.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("SD Card Utility", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("SD Card Utility", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, start)))))
 }
