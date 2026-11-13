@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.img
+*.img.gz
+*.img.gz.json
+*.img.gz.sha256
+*.log

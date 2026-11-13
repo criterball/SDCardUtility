@@ -1,0 +1,139 @@
+//! Hidden developer/test command line:  SDCardUtility --cli <command> ... [--log file]
+//!   list
+//!   analyze <disk|image.img>
+//!   backup  <disk> <out.img.gz> [--full] [--no-verify]
+//!   restore <image> <disk> --yes-erase [--no-verify]
+//! <disk> is the id shown by `list` (e.g. 4, "Disk 4", sdb, disk4).
+
+use crate::device::FileDev;
+use crate::disk::{self, DiskInfo};
+use crate::job::{self, Progress};
+use crate::util::human;
+use anyhow::{bail, Result};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+
+fn find_disk(sel: &str) -> Result<DiskInfo> {
+    let disks = disk::list_disks()?;
+    disks
+        .into_iter()
+        .find(|d| d.id == sel || d.id == format!("Disk {sel}") || d.path == sel)
+        .ok_or_else(|| anyhow::anyhow!("no removable disk '{sel}' (use `list`)"))
+}
+
+pub fn run(args: Vec<String>) -> i32 {
+    let mut log_file: Option<PathBuf> = None;
+    let mut a: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(x) = it.next() {
+        if x == "--log" {
+            log_file = it.next().map(PathBuf::from);
+        } else {
+            a.push(x);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let r = exec(&a, &mut out);
+    if let Err(e) = &r {
+        out.push(format!("ERROR: {e:#}"));
+        eprintln!("ERROR: {e:#}");
+    }
+    if let Some(f) = log_file {
+        if let Ok(mut fh) = std::fs::File::create(f) {
+            for l in &out {
+                let _ = writeln!(fh, "{l}");
+            }
+        }
+    }
+    if r.is_ok() { 0 } else { 1 }
+}
+
+fn wait(p: &Progress, out: &mut Vec<String>) -> Result<String> {
+    let mut last = String::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let ph = p.phase.lock().unwrap().clone();
+        let done = p.done.load(Relaxed);
+        let tot = p.total.load(Relaxed);
+        let el = p.phase_start.lock().unwrap().elapsed().as_secs_f64().max(0.1);
+        let line = if tot > 0 {
+            format!("{ph}: {:.1}% {} / {} ({}/s)", done as f64 * 100.0 / tot as f64, human(done), human(tot), human((done as f64 / el) as u64))
+        } else {
+            ph.clone()
+        };
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+        if let Some(r) = p.result.lock().unwrap().clone() {
+            out.extend(p.log.lock().unwrap().iter().cloned());
+            return r.map_err(|e| anyhow::anyhow!(e));
+        }
+    }
+}
+
+fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
+    macro_rules! say { ($s:expr) => {{ let s: String = $s; println!("{s}"); out.push(s); }}; }
+    let has = |f: &str| a.iter().any(|x| x == f);
+    match a.first().map(|s| s.as_str()) {
+        Some("list") => {
+            say!(format!("elevated: {}", disk::is_elevated()));
+            for d in disk::list_disks()? {
+                say!(format!("{} | {} | {} | {} | sector {} | mounts {:?}", d.id, d.path, d.model, human(d.size), d.sector, d.mounts));
+            }
+        }
+        Some("analyze") => {
+            let t = a.get(1).ok_or_else(|| anyhow::anyhow!("analyze <disk|image>"))?;
+            let p = Progress::new(true);
+            let pb = PathBuf::from(t);
+            let an = if pb.is_file() {
+                let mut dev = FileDev::open(&pb)?;
+                crate::analyze::analyze(&mut dev, "image")?
+            } else {
+                let d = find_disk(t)?;
+                let mut dev = disk::open_read(&d)?;
+                crate::analyze::analyze(&mut dev, &d.model)?
+            };
+            job::log_analysis(&an, &p);
+            if has("--check") {
+                // Independent cross-check of the ext4 used-block map.
+                let mut dev: Box<dyn crate::device::BlockDev> = if pb.is_file() {
+                    Box::new(FileDev::open(&pb)?)
+                } else {
+                    Box::new(disk::open_read(&find_disk(t)?)?)
+                };
+                for part in &an.table.parts {
+                    if let Ok(Some(fs)) = crate::fs::ext4::Ext4::open(&mut *dev, part.start, part.size) {
+                        let (ni, nb, miss) = fs.verify_used_map(&mut *dev, &an.used)?;
+                        say!(format!("ext4 check partition {}: {ni} inodes, {nb} blocks, {} misses", part.num, miss.len()));
+                        for m in miss {
+                            say!(format!("  MISS {m}"));
+                        }
+                    }
+                }
+            }
+            say!(format!("image_end={} used={} ({} ranges) suggested='{}'", human(an.image_end), human(an.used_bytes()), an.used.0.len(), an.suggested_name));
+            out.extend(p.log.lock().unwrap().iter().cloned());
+        }
+        Some("backup") => {
+            let (Some(d), Some(o)) = (a.get(1), a.get(2)) else { bail!("backup <disk> <out.img.gz>") };
+            let opts = job::BackupOpts { disk: find_disk(d)?, out: PathBuf::from(o), skip_free: !has("--full"), verify: !has("--no-verify") };
+            let p = job::spawn(true, move |p| job::backup(opts, p));
+            let m = wait(&p, out)?;
+            say!(m);
+        }
+        Some("restore") => {
+            let (Some(i), Some(d)) = (a.get(1), a.get(2)) else { bail!("restore <image> <disk> --yes-erase") };
+            if !has("--yes-erase") {
+                bail!("restore erases the card: pass --yes-erase to confirm");
+            }
+            let opts = job::RestoreOpts { image: PathBuf::from(i), disk: find_disk(d)?, expand: has("--expand"), verify: !has("--no-verify") };
+            let p = job::spawn(true, move |p| job::restore(opts, p));
+            let m = wait(&p, out)?;
+            say!(m);
+        }
+        _ => bail!("commands: list | analyze | backup | restore"),
+    }
+    Ok(())
+}

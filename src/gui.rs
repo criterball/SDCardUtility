@@ -1,0 +1,526 @@
+//! egui front end — identical look and behaviour on Windows, Linux and macOS.
+
+use crate::analyze::Analysis;
+use crate::disk::{self, DiskInfo};
+use crate::image::{self, ImageMeta};
+use crate::job::{self, Progress};
+use crate::util::{human, human_duration};
+use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type Shared<T> = Arc<Mutex<Option<T>>>;
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Backup,
+    Restore,
+}
+
+struct Confirm {
+    understood: bool,
+}
+
+pub struct App {
+    tab: Tab,
+    elevated: bool,
+    disks: Vec<DiskInfo>,
+    disk_err: Option<String>,
+    // backup
+    b_sel: Option<String>,
+    analysis: Shared<Result<Analysis, String>>,
+    analysed: Option<String>,
+    b_folder: PathBuf,
+    b_name: String,
+    b_name_edited: bool,
+    b_skip_free: bool,
+    b_verify: bool,
+    // restore
+    r_image: Option<PathBuf>,
+    r_meta: Option<ImageMeta>,
+    r_size: Option<u64>,
+    r_sel: Option<String>,
+    r_expand: bool,
+    r_verify: bool,
+    confirm: Option<Confirm>,
+    // job
+    job: Option<Arc<Progress>>,
+    job_name: String,
+    last: Option<Result<String, String>>,
+    log: Vec<String>,
+}
+
+const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
+const RED: Color32 = Color32::from_rgb(235, 90, 80);
+const AMBER: Color32 = Color32::from_rgb(240, 180, 60);
+
+fn default_folder() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let docs = home.join("Documents");
+    if docs.is_dir() { docs } else { home }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        for (ts, f) in style.text_styles.iter_mut() {
+            f.size = match ts {
+                egui::TextStyle::Heading => 22.0,
+                egui::TextStyle::Small => 11.0,
+                _ => 14.5,
+            };
+        }
+        cc.egui_ctx.set_style(style);
+        let mut app = App {
+            tab: Tab::Backup,
+            elevated: disk::is_elevated(),
+            disks: vec![],
+            disk_err: None,
+            b_sel: None,
+            analysis: Arc::new(Mutex::new(None)),
+            analysed: None,
+            b_folder: default_folder(),
+            b_name: String::new(),
+            b_name_edited: false,
+            b_skip_free: true,
+            b_verify: true,
+            r_image: None,
+            r_meta: None,
+            r_size: None,
+            r_sel: None,
+            r_expand: false,
+            r_verify: true,
+            confirm: None,
+            job: None,
+            job_name: String::new(),
+            last: None,
+            log: vec![],
+        };
+        app.refresh();
+        app
+    }
+
+    fn refresh(&mut self) {
+        match disk::list_disks() {
+            Ok(d) => {
+                self.disks = d;
+                self.disk_err = None;
+            }
+            Err(e) => self.disk_err = Some(format!("{e:#}")),
+        }
+        let keep = |sel: &mut Option<String>, disks: &[DiskInfo]| {
+            if sel.as_ref().is_some_and(|p| !disks.iter().any(|d| &d.path == p)) {
+                *sel = None;
+            }
+        };
+        keep(&mut self.b_sel, &self.disks);
+        keep(&mut self.r_sel, &self.disks);
+        if self.b_sel.is_none() {
+            self.b_sel = self.disks.first().map(|d| d.path.clone());
+        }
+        self.analysed = None; // re-analyse current selection
+    }
+
+    fn disk(&self, path: &Option<String>) -> Option<DiskInfo> {
+        path.as_ref().and_then(|p| self.disks.iter().find(|d| &d.path == p).cloned())
+    }
+
+    fn busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.result.lock().unwrap().is_none())
+    }
+
+    fn start_analysis(&mut self) {
+        let Some(d) = self.disk(&self.b_sel) else { return };
+        if self.analysed.as_deref() == Some(d.path.as_str()) {
+            return;
+        }
+        self.analysed = Some(d.path.clone());
+        let slot = Arc::new(Mutex::new(None));
+        self.analysis = slot.clone();
+        std::thread::spawn(move || {
+            let r = disk::open_read(&d)
+                .and_then(|mut dev| crate::analyze::analyze(&mut dev, &d.model))
+                .map_err(|e| format!("{e:#}"));
+            *slot.lock().unwrap() = Some(r);
+        });
+    }
+
+    fn pick_image(&mut self, p: PathBuf) {
+        self.r_meta = image::load_meta(&p);
+        self.r_size = self.r_meta.as_ref().map(|m| m.image_size).or_else(|| {
+            (!image::is_gzip(&p)).then(|| std::fs::metadata(&p).map(|m| m.len()).ok()).flatten()
+        });
+        self.r_image = Some(p);
+    }
+
+    // ------------------------------------------------------------- panels
+
+    fn top(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.heading("SD Card Utility");
+            ui.add_space(20.0);
+            let busy = self.busy();
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.selectable_value(&mut self.tab, Tab::Backup, RichText::new("  Backup  ").size(16.0));
+                ui.selectable_value(&mut self.tab, Tab::Restore, RichText::new("  Restore  ").size(16.0));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!busy, egui::Button::new("⟳ Refresh cards")).clicked() {
+                    self.refresh();
+                }
+            });
+        });
+        if !self.elevated {
+            ui.colored_label(RED, "Administrator / root rights are required to access SD cards.");
+            #[cfg(unix)]
+            if ui.button("Restart with administrator rights").clicked() {
+                relaunch_elevated();
+            }
+        }
+        if let Some(e) = &self.disk_err {
+            ui.colored_label(RED, e);
+        }
+        ui.add_space(4.0);
+    }
+
+    fn disk_combo(ui: &mut egui::Ui, id: &str, disks: &[DiskInfo], sel: &mut Option<String>) -> bool {
+        let before = sel.clone();
+        let text = sel
+            .as_ref()
+            .and_then(|p| disks.iter().find(|d| &d.path == p))
+            .map(|d| d.label())
+            .unwrap_or_else(|| if disks.is_empty() { "No SD card found — insert one and press Refresh".into() } else { "Select a card".into() });
+        egui::ComboBox::from_id_salt(id).width(ui.available_width().min(640.0)).selected_text(text).show_ui(ui, |ui| {
+            for d in disks {
+                ui.selectable_value(sel, Some(d.path.clone()), d.label());
+            }
+        });
+        *sel != before
+    }
+
+    fn backup_tab(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        ui.label(RichText::new("Source card").strong());
+        ui.add_enabled_ui(!busy, |ui| {
+            if Self::disk_combo(ui, "bsrc", &self.disks, &mut self.b_sel) {
+                self.b_name_edited = false;
+            }
+        });
+        self.start_analysis();
+        let an = self.analysis.lock().unwrap().clone();
+        ui.add_space(4.0);
+        match &an {
+            None if self.b_sel.is_some() => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading card layout…");
+                });
+            }
+            None => {}
+            Some(Err(e)) => {
+                ui.colored_label(RED, e);
+            }
+            Some(Ok(a)) => {
+                if !self.b_name_edited {
+                    self.b_name = a.suggested_name.clone();
+                }
+                show_layout(ui, a);
+                ui.add_space(4.0);
+                let read = if self.b_skip_free { a.used_bytes() } else { a.image_end };
+                ui.label(format!(
+                    "Image size {}  ·  data to copy {}  ·  card {}",
+                    human(a.image_end),
+                    human(read),
+                    human(a.disk_size)
+                ));
+            }
+        }
+        ui.separator();
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.checkbox(&mut self.b_skip_free, "Skip free space — copy only used data (recommended)");
+            ui.checkbox(&mut self.b_verify, "Verify image after backup");
+            ui.add_space(4.0);
+            egui::Grid::new("bout").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("Save to folder");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.b_folder.display().to_string()).monospace());
+                    if ui.button("Browse…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().set_directory(&self.b_folder).pick_folder() {
+                            self.b_folder = f;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("File name");
+                ui.horizontal(|ui| {
+                    if ui.add(egui::TextEdit::singleline(&mut self.b_name).desired_width(360.0)).changed() {
+                        self.b_name_edited = true;
+                    }
+                    ui.label(".img.gz");
+                    if self.b_name_edited && ui.small_button("use detected name").clicked() {
+                        self.b_name_edited = false;
+                    }
+                });
+                ui.end_row();
+            });
+        });
+        let out = self.b_folder.join(format!("{}.img.gz", crate::util::sanitize_name(&self.b_name)));
+        let ready = matches!(an, Some(Ok(_))) && !self.b_name.trim().is_empty() && !busy;
+        ui.add_space(8.0);
+        if out.exists() {
+            ui.colored_label(AMBER, format!("{} already exists and will be replaced.", out.display()));
+        }
+        if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(17.0)).min_size(egui::vec2(180.0, 36.0))).clicked() {
+            let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify };
+            self.job_name = "Backup".into();
+            self.last = None;
+            self.job = Some(job::spawn(false, move |p| job::backup(opts, p)));
+        }
+    }
+
+    fn restore_tab(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        ui.label(RichText::new("Image file").strong());
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                let t = self.r_image.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "No image selected".into());
+                ui.label(RichText::new(t).monospace());
+                if ui.button("Browse…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Disk images", &["gz", "img"])
+                        .set_directory(&self.b_folder)
+                        .pick_file()
+                    {
+                        self.pick_image(p);
+                    }
+                }
+            });
+        });
+        if let Some(m) = &self.r_meta {
+            egui::Grid::new("rmeta").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+                ui.label("System");
+                ui.label(m.os_name.clone().unwrap_or_else(|| "unknown".into()) + if m.raspberry_pi { " (Raspberry Pi)" } else { "" });
+                ui.end_row();
+                ui.label("Created");
+                ui.label(m.created.get(..16).unwrap_or(&m.created).replace('T', " "));
+                ui.end_row();
+                ui.label("Source card");
+                ui.label(format!("{} ({})", m.source_model, human(m.source_size)));
+                ui.end_row();
+                ui.label("Image size");
+                ui.label(format!("{}  ·  data {}", human(m.image_size), human(m.used.iter().map(|(s, e)| e - s).sum())));
+                ui.end_row();
+            });
+        } else if let Some(p) = &self.r_image {
+            match self.r_size {
+                Some(s) => ui.label(format!("Raw image, {}", human(s))),
+                None => ui.label(format!(
+                    "Compressed image without info file ({}); its full size is measured before writing.",
+                    human(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                )),
+            };
+        }
+        ui.separator();
+        ui.label(RichText::new("Target card").strong());
+        ui.add_enabled_ui(!busy, |ui| {
+            Self::disk_combo(ui, "rdst", &self.disks, &mut self.r_sel);
+        });
+        let target = self.disk(&self.r_sel);
+        let mut fits = true;
+        if let (Some(t), Some(s)) = (&target, self.r_size) {
+            fits = s <= t.size;
+            if fits {
+                ui.colored_label(GREEN, format!("Fits: image {} on card {}", human(s), human(t.size)));
+            } else {
+                ui.colored_label(RED, format!("Too large: image {} does not fit on card {}", human(s), human(t.size)));
+            }
+        }
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.add_enabled(false, egui::Checkbox::new(&mut self.r_expand, "Expand last partition to fill the card"))
+                .on_disabled_hover_text("Coming in the next build. Raspberry Pi OS grows its root partition on first boot.");
+            ui.checkbox(&mut self.r_verify, "Verify card after writing");
+        });
+        ui.add_space(8.0);
+        let ready = self.r_image.is_some() && target.is_some() && fits && !busy;
+        if ui
+            .add_enabled(ready, egui::Button::new(RichText::new("  Restore to card…  ").size(17.0)).min_size(egui::vec2(200.0, 36.0)))
+            .clicked()
+        {
+            self.confirm = Some(Confirm { understood: false });
+        }
+    }
+
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(c) = &mut self.confirm else { return };
+        let Some(t) = self.r_sel.as_ref().and_then(|p| self.disks.iter().find(|d| &d.path == p)).cloned() else {
+            self.confirm = None;
+            return;
+        };
+        let mut go = false;
+        let mut close = false;
+        egui::Window::new("Erase card?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Everything on this card will be permanently erased:").strong());
+                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.add_space(6.0);
+                ui.checkbox(&mut c.understood, "I understand — erase it and restore the image");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(c.understood, egui::Button::new(RichText::new("Erase and restore").color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40))).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if go {
+            let opts = job::RestoreOpts { image: self.r_image.clone().unwrap(), disk: t, expand: self.r_expand, verify: self.r_verify };
+            self.job_name = "Restore".into();
+            self.last = None;
+            self.job = Some(job::spawn(false, move |p| job::restore(opts, p)));
+        }
+        if go || close {
+            self.confirm = None;
+        }
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        if let Some(j) = self.job.clone() {
+            self.log = j.log.lock().unwrap().clone();
+            if let Some(r) = j.result.lock().unwrap().clone() {
+                self.last = Some(r);
+                self.job = None;
+                self.refresh();
+            } else {
+                let ph = j.phase.lock().unwrap().clone();
+                let done = j.done.load(Relaxed);
+                let tot = j.total.load(Relaxed);
+                let el = j.phase_start.lock().unwrap().elapsed().as_secs_f64();
+                let speed = done as f64 / el.max(0.1);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("{}: {ph}", self.job_name)).strong());
+                });
+                ui.horizontal(|ui| {
+                    if tot > 0 {
+                        let f = done as f32 / tot as f32;
+                        let eta = if speed > 0.0 { (tot - done.min(tot)) as f64 / speed } else { f64::NAN };
+                        let txt = format!("{:.1}%  ·  {} / {}  ·  {}/s  ·  {} left", f * 100.0, human(done), human(tot), human(speed as u64), human_duration(eta));
+                        ui.add(egui::ProgressBar::new(f).text(txt).desired_width(ui.available_width() - 90.0));
+                    } else {
+                        ui.add(egui::ProgressBar::new(0.0).animate(true).desired_width(ui.available_width() - 90.0));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        j.cancel.store(true, Relaxed);
+                    }
+                });
+            }
+        }
+        match &self.last {
+            Some(Ok(m)) => {
+                ui.colored_label(GREEN, format!("✔ {m}"));
+            }
+            Some(Err(e)) => {
+                ui.colored_label(RED, format!("✖ {e}"));
+            }
+            None => {}
+        }
+        egui::CollapsingHeader::new("Log").default_open(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(160.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
+                for l in &self.log {
+                    ui.label(RichText::new(l).monospace().size(12.0));
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+}
+
+fn show_layout(ui: &mut egui::Ui, a: &Analysis) {
+    if let Some(n) = &a.os_name {
+        ui.label(RichText::new(format!("Detected: {n}{}", if a.is_rpi { "  (Raspberry Pi)" } else { "" })).color(GREEN));
+    } else if a.is_rpi {
+        ui.label(RichText::new("Detected: Raspberry Pi card").color(GREEN));
+    }
+    egui::Grid::new("parts").striped(true).num_columns(6).spacing([16.0, 3.0]).show(ui, |ui| {
+        for h in ["#", "Type", "Size", "Filesystem", "Label", "Used"] {
+            ui.label(RichText::new(h).strong());
+        }
+        ui.end_row();
+        for (p, f) in a.table.parts.iter().zip(&a.fs) {
+            ui.label(p.num.to_string());
+            ui.label(&p.type_name);
+            ui.label(human(p.size));
+            ui.label(&f.kind);
+            ui.label(&f.label);
+            ui.label(f.used.as_ref().map(|r| human(r.total())).unwrap_or_else(|| if p.container { "".into() } else { "copied in full".into() }));
+            ui.end_row();
+        }
+    });
+    for n in &a.notes {
+        ui.colored_label(AMBER, n);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("top").show(ctx, |ui| self.top(ui));
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status(ui));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                Tab::Backup => self.backup_tab(ui),
+                Tab::Restore => self.restore_tab(ui),
+            });
+        });
+        self.confirm_window(ctx);
+        let analysing = self.analysis.lock().unwrap().is_none() && self.analysed.is_some();
+        if self.job.is_some() || analysing {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn relaunch_elevated() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    #[cfg(target_os = "linux")]
+    let r = {
+        let mut c = std::process::Command::new("pkexec");
+        c.arg("env");
+        for k in ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
+            if let Ok(v) = std::env::var(k) {
+                c.arg(format!("{k}={v}"));
+            }
+        }
+        c.arg(&exe).spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(format!("do shell script \"'{}' > /dev/null 2>&1 &\" with administrator privileges", exe.display()))
+        .spawn();
+    if r.is_ok() {
+        std::process::exit(0);
+    }
+}
+
+pub fn run() -> eframe::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("SD Card Utility")
+            .with_inner_size([920.0, 680.0])
+            .with_min_inner_size([640.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native("SD Card Utility", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

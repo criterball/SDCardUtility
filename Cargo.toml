@@ -1,0 +1,41 @@
+[package]
+name = "sdcard_utility"
+version = "0.1.0"
+edition = "2021"
+description = "Back up and restore SD card images (Raspberry Pi aware)"
+
+[[bin]]
+name = "SDCardUtility"
+path = "src/main.rs"
+
+[features]
+dev-unelevated = []
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+rfd = "0.15"
+flate2 = { version = "1.0.35", default-features = false, features = ["zlib-rs"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO",
+  "Win32_Security", "Win32_System_SystemInformation", "Win32_UI_Shell",
+  "Win32_System_Console",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
