@@ -61,7 +61,7 @@ src/
 ## Milestones
 - **v0.1** (done): list cards, backup to `.img.gz` (used blocks only, auto-naming), restore + verify, GPT backup header fix-up.
 - **v0.2 Diagnostics** (done): card info, surface scan, quick fake check, full capacity test, speed benchmark.
-- **v0.3 Recovery** (GUI: Recovery tab): rescue imaging (done Nov 14: backup Rescue mode `rescue.rs`; two-pass resumable Rescue image with ddrescue map `rescuemap.rs`), lost-partition recovery (finder + MBR rebuild with undo file done Nov 14, `findpart.rs`), FAT check + safe repairs (done Nov 14, `fatcheck.rs`), file carving (done Nov 14, `carve.rs`: JPEG/PNG/MP4/MOV), SD-spec formatting (done Nov 14, `sdformat.rs`: FAT32 ≤32 GB / exFAT above, BU-aligned, quick or full erase).
+- **v0.3 Recovery** (done; GUI: Recovery tab): rescue imaging (done Nov 14: backup Rescue mode `rescue.rs`; two-pass resumable Rescue image with ddrescue map `rescuemap.rs`), lost-partition recovery (finder + MBR rebuild with undo file done Nov 14, `findpart.rs`), FAT check + safe repairs incl. lost chains -> FOUND.nnn\FILEnnnn.CHK (done Nov 14, `fatcheck.rs`; exFAT check `exfatcheck.rs`), file carving (done Nov 14, `carve.rs`: JPEG/PNG/MP4/MOV), SD-spec formatting (done Nov 14, `sdformat.rs`: FAT32 ≤32 GB / exFAT above, BU-aligned, quick or full erase).
 - **v0.4 Resize**: ext4 shrink for smaller cards, expand on restore, `.img.xz` input (done early, Nov 14).
 
 ## Testing

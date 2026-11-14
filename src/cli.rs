@@ -203,6 +203,46 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
                 say!(m);
             }
         }
+        #[cfg(feature = "dev-tools")]
+        Some("fat-unlink") => {
+            // TEST ONLY: delete a root-directory entry (and its long-name entries) on a FAT32
+            // card without freeing its clusters, which turns the file into a lost chain.
+            let (Some(d), Some(name)) = (a.get(1), a.get(2)) else { bail!("fat-unlink <disk> <8.3 NAME> --yes") };
+            if !has("--yes") {
+                bail!("pass --yes");
+            }
+            let disk = find_disk(d)?;
+            use crate::device::BlockDev;
+            let mut dev = disk::open_read(&disk)?;
+            let part = crate::partition::parse(&mut dev)?.parts.into_iter().next().ok_or_else(|| anyhow::anyhow!("no partition"))?;
+            let mut bs = [0u8; 512];
+            dev.read_at(part.start, &mut bs)?;
+            let le = |o: usize, n: usize| bs[o..o + n].iter().rev().fold(0u64, |a, &b| a << 8 | b as u64);
+            let (bps, spc, rsv, nf, fsz, root) = (le(11, 2), le(13, 1), le(14, 2), le(16, 1), le(36, 4), le(44, 4));
+            let data = part.start + (rsv + nf * fsz) * bps;
+            let rootoff = data + (root - 2) * spc * bps;
+            let mut dir = vec![0u8; (spc * bps) as usize];
+            dev.read_at(rootoff, &mut dir)?;
+            let (base, ext) = name.split_once('.').unwrap_or((name.as_str(), ""));
+            let want = format!("{:<8}{:<3}", base.to_uppercase(), ext.to_uppercase());
+            let i = dir.chunks_exact(32).position(|e| e[11] != 0x0F && &e[..11] == want.as_bytes()).ok_or_else(|| anyhow::anyhow!("{want} not found in root"))?;
+            let mut k = i;
+            loop {
+                dir[k * 32] = 0xE5;
+                if k == 0 || dir[(k - 1) * 32 + 11] != 0x0F {
+                    break;
+                }
+                k -= 1;
+            }
+            drop(dev);
+            let log = |s: String| println!("{s}");
+            let mut ws = disk::open_write_in_place(&disk, &log)?;
+            let mut b = crate::util::AlignedBuf::new(dir.len());
+            b.copy_from_slice(&dir);
+            ws.disk.write_aligned(rootoff, &b)?;
+            ws.finish(&log)?;
+            say!(format!("unlinked {want} (entries {k}..={i}); its clusters are now lost"));
+        }
         Some("findparts") => {
             let t = a.get(1).ok_or_else(|| anyhow::anyhow!("findparts <disk|image> [--deep]"))?;
             let pb = PathBuf::from(t);

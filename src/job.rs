@@ -899,8 +899,12 @@ pub fn fat_check_dev(dev: &mut dyn BlockDev, p: &Progress) -> Result<(String, Ve
                 for i in &r.issues {
                     p.log(format!("  problem: {i}"));
                 }
+                let mut last = "";
                 for f in &r.fixes {
-                    p.log(format!("  can repair: {}", f.0));
+                    if f.0 != last {
+                        p.log(format!("  can repair: {}", f.0));
+                        last = &f.0;
+                    }
                 }
                 out.push((part.start, r));
             }
@@ -908,7 +912,7 @@ pub fn fat_check_dev(dev: &mut dyn BlockDev, p: &Progress) -> Result<(String, Ve
         }
     }
     let probs: usize = out.iter().map(|x| x.1.issues.len()).sum();
-    let fixes: usize = out.iter().map(|x| x.1.fixes.len()).sum();
+    let fixes: usize = out.iter().map(|x| { let mut d: Vec<&String> = x.1.fixes.iter().map(|f| &f.0).collect(); d.dedup(); d.len() }).sum();
     let msg = match (out.len(), probs) {
         (0, _) => "No FAT or exFAT filesystem found".to_string(),
         (n, 0) => format!("{n} filesystem(s) checked: no problems"),
@@ -944,6 +948,7 @@ pub fn fat_check(d: DiskInfo, repair: bool, undo_dir: PathBuf, p: &Progress) -> 
     let log = |s: String| p.log(s);
     let mut ws = disk::open_write_in_place(&d, &log)?;
     let sec = ws.disk.sector;
+    let mut last_what: Option<&String> = None;
     for (what, off, data) in &fixes {
         // read-modify-write whole sectors
         let a = off / sec * sec;
@@ -952,11 +957,16 @@ pub fn fat_check(d: DiskInfo, repair: bool, undo_dir: PathBuf, p: &Progress) -> 
         ws.disk.read_aligned(a, &mut b)?;
         b[(off - a) as usize..(off - a) as usize + data.len()].copy_from_slice(data);
         ws.disk.write_aligned(a, &b)?;
-        p.log(format!("Repaired: {what}"));
+        if Some(what) != last_what {
+            p.log(format!("Repaired: {what}"));
+            last_what = Some(what);
+        }
     }
     ws.disk.flush()?;
     ws.finish(&log)?;
     let mut dev = disk::open_read(&d)?;
     let (after, _) = fat_check_dev(&mut dev, p)?;
-    Ok(format!("{} repair(s) applied. Re-check: {after}", fixes.len()))
+    let mut kinds: Vec<&String> = fixes.iter().map(|f| &f.0).collect();
+    kinds.dedup();
+    Ok(format!("{} repair(s) applied. Re-check: {after}", kinds.len()))
 }

@@ -474,7 +474,7 @@ impl App {
         ui.label(RichText::new("Check FAT / exFAT filesystem").strong());
         ui.label(
             RichText::new(
-                "Checks FAT12/16/32 and exFAT partitions: boot sector and its backup, both FAT copies (exFAT: the allocation bitmap), the directory tree (broken chains, loops, cross-linked files, wrong sizes), lost clusters and the free-space count. The check only reads. Repair fixes the safe metadata problems (boot sector, FAT copies, clean flag, free count) and saves the original sectors to an undo file first.",
+                "Checks FAT12/16/32 and exFAT partitions: boot sector and its backup, both FAT copies (exFAT: the allocation bitmap), the directory tree (broken chains, loops, cross-linked files, wrong sizes), lost clusters and the free-space count. The check only reads. Repair fixes the safe metadata problems (boot sector, FAT copies, clean flag, free count), saves lost data as FOUND.000\\FILEnnnn.CHK files like chkdsk, and saves the original sectors to an undo file first.",
             )
             .small()
             .weak(),
@@ -1064,10 +1064,10 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(RichText::new(t.label()).monospace().color(AMBER));
                 ui.add_space(4.0);
-                ui.label("Only filesystem metadata is changed: the boot sector or its backup, the second FAT copy, the clean flag and the free-space count. File data is not touched.");
+                ui.label("Only filesystem metadata is changed: the boot sector or its backup, the second FAT copy, the clean flag, the free-space count, and a FOUND.000 folder for lost data. File data is not touched.");
                 ui.label(RichText::new(format!("The original sectors are saved to {} first.", self.b_folder.display())).small());
                 ui.label(
-                    RichText::new("Lost or cross-linked clusters are only reported. Copy off anything important first.").color(AMBER),
+                    RichText::new("Lost data is saved as FOUND.000\\FILEnnnn.CHK files; nothing is deleted. Cross-linked files are only reported. Copy off anything important first.").color(AMBER),
                 );
                 ui.add_space(6.0);
                 ui.checkbox(&mut c.understood, "Repair this card's filesystem");

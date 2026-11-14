@@ -45,19 +45,23 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 
 ## Recovery
 - **Rescue image** (for a card with read errors; the card is only read): works like GNU ddrescue. Pass 1 copies everything that reads easily and skips failing areas. Pass 2 goes back and reads those sector by sector. The output is a raw `.img` plus a `.map` file in ddrescue's format. If the rescue stops (cancelled, or the card drops out), running it again with the same file name continues where it left off. The map also works with ddrescue on Linux.
-- **Check FAT / exFAT filesystem**: checks FAT12/16/32 and exFAT partitions (for exFAT: the boot-region checksums, the up-case table, and the allocation bitmap against the files). It compares the boot sector with its backup and the two FAT copies, walks the directory tree (broken chains, loops, cross-linked files, sizes that don't match their chains), and looks for lost clusters and a wrong free-space count. The check only reads. **Repair** fixes the safe metadata problems: the boot sector from its backup, FAT #2 from FAT #1, the clean flag, and the free count. It saves the original sectors to an undo file first. Lost and cross-linked clusters are reported but not freed.
+- **Check FAT / exFAT filesystem**: checks FAT12/16/32 and exFAT partitions (for exFAT: the boot-region checksums, the up-case table, and the allocation bitmap against the files). It compares the boot sector with its backup and the two FAT copies, walks the directory tree (broken chains, loops, cross-linked files, sizes that don't match their chains), and looks for lost clusters and a wrong free-space count. The check only reads. **Repair** fixes the safe metadata problems: the boot sector from its backup, FAT #2 from FAT #1, the clean flag, and the free count. Lost cluster chains are saved as `FOUND.000\FILEnnnn.CHK` files, as chkdsk does; nothing is freed or deleted. Cross-linked files are only reported. The original sectors are saved to an undo file first.
 - **Recover photos and videos** (read-only): finds JPEG, PNG, MP4 and MOV files by their content, even after the card was formatted or its filesystem is damaged, and saves them to a folder you choose. Each file's length comes from its own internal structure, so recovered files are complete, not padded. Files must be stored in one piece, which is normal on camera and phone cards.
 - **Find lost partitions**: looks for FAT, exFAT, ext2/3/4 and swap filesystems that the partition table no longer lists. Quick mode checks 1 MB-aligned starts; deep mode reads every sector. The scan itself is read-only. If something is missing, **Rebuild partition table** writes a new MBR listing what was found. It first saves the old sector 0 to a file, so you can undo it, and it doesn't touch filesystem data.
 - **Format (SD specification)**: one FAT32 partition for cards up to 32 GB, exFAT above that. It's laid out like the official SD Card Formatter: 4/16/32/64 MB boundary units, 32 KB (FAT32) or 128 KB (exFAT) clusters, and filesystem areas aligned to the card's erase blocks. It's a quick format by default; **Full erase** overwrites every sector with zeros first. Everything written is read back and checked.
 
 ## Not yet implemented
-- Shrinking ext4 so an image fits a smaller card (planned).
-- Expanding the last partition on a larger card (planned; Raspberry Pi OS expands itself on first boot).
+- Shrinking ext4 so an image fits a smaller card (planned for v0.4).
+- Expanding the last partition on a larger card (planned for v0.4; Raspberry Pi OS expands itself on first boot).
+- Rebuilding the partition table of a GPT card (MBR cards only for now).
+- Photo/video recovery of fragmented files (each file must be stored in one piece).
+- exFAT repair beyond the boot region and the clean flag (other exFAT problems are reported only).
 
 ## Roadmap
-- **v0.2 Diagnostics & testing:** card info, read-only surface scan, speed benchmark, quick fake-capacity check, full capacity test (H2testw/F3 style).
-- **v0.3 Recovery:** rescue imaging of failing cards (done: two-pass, resumable, ddrescue map format), lost-partition recovery (done for MBR cards), FAT check and safe repairs (done), photo/video carving (done: JPEG, PNG, MP4/MOV), SD-spec formatting (done).
-- **v0.4 Resize:** ext4 shrink for smaller cards, expand on restore. (`.img.xz` input is already done.)
+- **v0.1 Backup & restore** (done).
+- **v0.2 Diagnostics & testing** (done): card info, read-only surface scan, speed benchmark, quick fake-capacity check, full capacity test (H2testw/F3 style).
+- **v0.3 Recovery** (done): rescue imaging of failing cards (two-pass, resumable, ddrescue map format), lost-partition finder and MBR rebuild, FAT/exFAT check with safe repairs (lost data saved as `.CHK` files), photo/video recovery (JPEG, PNG, MP4/MOV), SD-spec formatting, `.img.xz` restore, exFAT free-space skipping in backups.
+- **v0.4 Resize:** ext4 shrink for smaller cards, expand on restore.
 
 ## Build
 Install [Rust](https://rustup.rs), then:

@@ -1,6 +1,6 @@
 [package]
 name = "sdcard_utility"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Back up and restore SD card images (Raspberry Pi aware)"
 
@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [features]
 dev-unelevated = []
+# Test-only CLI commands that damage filesystems on purpose (never in release builds).
+dev-tools = []
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }

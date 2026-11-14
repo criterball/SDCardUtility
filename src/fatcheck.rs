@@ -134,6 +134,12 @@ impl Geo {
     }
 }
 
+/// Windows keeps a volume-dirty flag in byte 65 of the main FAT32 boot sector only,
+/// so that byte is not compared against the backup.
+fn differs_ignoring_flags(a: &[u8], b: &[u8]) -> bool {
+    a.iter().zip(b).enumerate().any(|(i, (x, y))| i != 65 && x != y)
+}
+
 fn name83(e: &[u8]) -> String {
     let b = String::from_utf8_lossy(&e[0..8]).trim_end().to_string();
     let x = String::from_utf8_lossy(&e[8..11]).trim_end().to_string();
@@ -157,7 +163,7 @@ pub fn check(dev: &mut dyn BlockDev, base: u64, part_size: u64) -> Result<Report
             g = gb;
         }
         (None, None) => bail!("no valid FAT boot sector at this position"),
-        (Some(m), _) if m.bits == 32 && bk != bs => {
+        (Some(m), _) if m.bits == 32 && differs_ignoring_flags(&bk, &bs) => {
             r.issues.push("Backup boot sector differs from the main one".into());
             r.fixes.push(("Refresh the backup boot sector".into(), base + m.backup * m.bps, bs.clone()));
         }
@@ -348,8 +354,13 @@ pub fn check(dev: &mut dyn BlockDev, base: u64, part_size: u64) -> Result<Report
             }
         }
     }
+    let mut free_after = r.free;
     if lost > 0 {
         note(&mut r, format!("{lost} lost cluster(s) in {chains} chain(s) ({}) are allocated but belong to no file", crate::util::human(lost * g.csize())));
+        if let Some(fx) = save_lost(dev, &g, &fat, &owner, &pointed, max)? {
+            free_after -= 1; // the new FOUND.nnn directory takes one cluster
+            r.fixes.extend(fx);
+        }
     }
 
     // FSInfo free count
@@ -358,14 +369,137 @@ pub fn check(dev: &mut dyn BlockDev, base: u64, part_size: u64) -> Result<Report
         dev.read_at(base + g.fsinfo * g.bps, &mut fi)?;
         if le32(&fi, 0) == 0x4161_5252 && le32(&fi, 484) == 0x6141_7272 {
             let stored = le32(&fi, 488);
-            if stored != r.free && stored != 0xFFFF_FFFF {
-                r.issues.push(format!("FSInfo free count is {stored}, actual free clusters {}", r.free));
-                fi[488..492].copy_from_slice(&(r.free as u32).to_le_bytes());
+            if stored != 0xFFFF_FFFF && stored != free_after {
+                if stored != r.free {
+                    r.issues.push(format!("FSInfo free count is {stored}, actual free clusters {}", r.free));
+                }
+                fi[488..492].copy_from_slice(&(free_after as u32).to_le_bytes());
                 r.fixes.push(("Correct the FSInfo free-cluster count".into(), base + g.fsinfo * g.bps, fi));
             }
         }
     }
     Ok(r)
+}
+
+/// FAT date and time words for "now".
+fn fat_now() -> (u16, u16) {
+    use chrono::{Datelike, Timelike};
+    let t = chrono::Local::now();
+    let date = (((t.year().clamp(1980, 2107) - 1980) as u16) << 9) | ((t.month() as u16) << 5) | t.day() as u16;
+    let time = ((t.hour() as u16) << 11) | ((t.minute() as u16) << 5) | (t.second() as u16 / 2);
+    (date, time)
+}
+
+fn dir_entry(name: &[u8; 11], attr: u8, cluster: u64, size: u64, bits: u32) -> [u8; 32] {
+    let (d, t) = fat_now();
+    let mut e = [0u8; 32];
+    e[..11].copy_from_slice(name);
+    e[11] = attr;
+    e[14..16].copy_from_slice(&t.to_le_bytes());
+    e[16..18].copy_from_slice(&d.to_le_bytes());
+    e[18..20].copy_from_slice(&d.to_le_bytes());
+    if bits == 32 {
+        e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    }
+    e[22..24].copy_from_slice(&t.to_le_bytes());
+    e[24..26].copy_from_slice(&d.to_le_bytes());
+    e[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    e[28..32].copy_from_slice(&(size.min(u32::MAX as u64) as u32).to_le_bytes());
+    e
+}
+
+/// chkdsk-style recovery: list each well-formed lost chain as FOUND.nnn\FILEnnnn.CHK.
+/// Nothing is freed; the data just becomes reachable again. Returns the writes, or
+/// None when it can't be done safely (FAT12, no free cluster, full root directory).
+fn save_lost(dev: &mut dyn BlockDev, g: &Geo, fat: &[u8], owner: &[u32], pointed: &[bool], max: u64) -> Result<Option<Vec<(String, u64, Vec<u8>)>>> {
+    if g.bits == 12 {
+        return Ok(None);
+    }
+    // Well-formed chains: every cluster lost, no repeats, ends in end-of-chain.
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    for c in 2..max {
+        let v = g.get(fat, c);
+        if v == 0 || g.bad(v) || owner[c as usize] != 0 || pointed[c as usize] {
+            continue;
+        }
+        let (mut cur, mut n) = (c, 0u64);
+        let ok = loop {
+            if cur < 2 || cur >= max || owner[cur as usize] != 0 || n > max {
+                break false;
+            }
+            n += 1;
+            let nx = g.get(fat, cur);
+            if g.eoc(nx) {
+                break true;
+            }
+            if nx == 0 || g.bad(nx) {
+                break false;
+            }
+            cur = nx;
+        };
+        if ok {
+            found.push((c, n));
+        }
+    }
+    let per_dir = (g.csize() / 32 - 2) as usize;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.truncate(per_dir.min(9999));
+    let Some(dircl) = (2..max).find(|&c| g.get(fat, c) == 0) else { return Ok(None) };
+
+    // Root directory: a free slot, and a FOUND.nnn name not yet used.
+    let mut slots: Vec<u64> = Vec::new(); // absolute offsets of root entries
+    let mut raw = Vec::new();
+    if g.bits == 32 {
+        let mut c = g.root_cluster;
+        let mut k = 0;
+        while c >= 2 && c < max && k < 65536 {
+            let mut b = vec![0u8; g.csize() as usize];
+            dev.read_at(g.cl_off(c), &mut b)?;
+            slots.extend((0..b.len() as u64 / 32).map(|i| g.cl_off(c) + i * 32));
+            raw.extend_from_slice(&b);
+            let v = g.get(fat, c);
+            if g.eoc(v) || v < 2 {
+                break;
+            }
+            c = v;
+            k += 1;
+        }
+    } else {
+        raw = vec![0u8; (g.root_entries * 32) as usize];
+        dev.read_at(g.root_off(), &mut raw)?;
+        slots.extend((0..g.root_entries).map(|i| g.root_off() + i * 32));
+    }
+    let ents: Vec<&[u8]> = raw.chunks_exact(32).collect();
+    let Some(slot) = ents.iter().position(|e| e[0] == 0 || e[0] == 0xE5) else { return Ok(None) };
+    let used_names: Vec<&[u8]> = ents.iter().take_while(|e| e[0] != 0).map(|e| &e[..11]).collect();
+    let Some(num) = (0..1000).find(|i| !used_names.contains(&format!("FOUND   {i:03}").as_bytes())) else { return Ok(None) };
+    let dname: [u8; 11] = format!("FOUND   {num:03}").as_bytes().try_into().unwrap();
+
+    let mut dir = vec![0u8; g.csize() as usize];
+    dir[..32].copy_from_slice(&dir_entry(b".          ", 0x10, dircl, 0, g.bits));
+    dir[32..64].copy_from_slice(&dir_entry(b"..         ", 0x10, 0, 0, g.bits));
+    for (i, (start, n)) in found.iter().enumerate() {
+        let name: [u8; 11] = format!("FILE{i:04}CHK").as_bytes().try_into().unwrap();
+        let o = 64 + i * 32;
+        dir[o..o + 32].copy_from_slice(&dir_entry(&name, 0x20, *start, n * g.csize(), g.bits));
+    }
+    let what = format!("Save {} lost chain(s) as FOUND.{num:03}\\FILEnnnn.CHK files", found.len());
+    let mut w = vec![
+        (what.clone(), g.cl_off(dircl), dir),
+        (what.clone(), slots[slot], dir_entry(&dname, 0x10, dircl, 0, g.bits).to_vec()),
+    ];
+    for i in 0..g.nfats {
+        let (o, bytes) = if g.bits == 32 {
+            let keep = le32(fat, (dircl * 4) as usize) & 0xF000_0000;
+            (dircl * 4, ((keep | 0x0FFF_FFFF) as u32).to_le_bytes().to_vec())
+        } else {
+            (dircl * 2, 0xFFFFu16.to_le_bytes().to_vec())
+        };
+        w.push((what.clone(), g.fat_off(i) + o, bytes));
+    }
+    Ok(Some(w))
 }
 
 #[cfg(test)]
@@ -464,6 +598,12 @@ mod tests {
         for gone in ["Boot sector", "FAT copies", "not cleanly", "FSInfo"] {
             assert!(!all2.contains(gone), "'{gone}' still reported:\n{all2}");
         }
-        assert!(all2.contains("cross-linked") && all2.contains("lost cluster"));
+        assert!(all2.contains("cross-linked"), "{all2}");
+        assert!(!all2.contains("lost cluster"), "lost chain should now be a file:
+{all2}");
+        // The lost chain 40-41 is now FOUND.000\FILE0000.CHK, two clusters long.
+        let fat = crate::fs::fat::Fat::open(&mut v.d, PS, (2 << 30) - PS).unwrap().unwrap();
+        let root = fat.root_dir(&mut v.d).unwrap();
+        assert!(root.iter().any(|e| e.name == "found.000" && e.attr & 0x10 != 0), "{:?}", root.iter().map(|e| &e.name).collect::<Vec<_>>());
     }
 }
