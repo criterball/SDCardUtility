@@ -1006,6 +1006,27 @@ pub fn expand_last(ws: &mut disk::WriteSession, p: &Progress) -> Result<String> 
         p.log(m.clone());
         return Ok(m);
     }
+    // 0. A card imaged from a running system has a journal that needs recovery.
+    // Replay it here (on the restored copy only) the way the kernel would at mount.
+    p.phase("Checking ext4 journal", 0);
+    if let Some(r) = crate::fs::jbd2::plan_replay(ws, last.start, last.size)? {
+        p.log(format!(
+            "Replaying ext4 journal: {} transaction(s), {} block(s), {} revoked",
+            r.transactions, r.blocks, r.revoked
+        ));
+        for (off, d) in &r.writes {
+            p.check()?;
+            write_any(ws, *off, d)?;
+        }
+        ws.disk.flush()?;
+        ws.disk.drop_cache();
+        if crate::fs::jbd2::plan_replay(ws, last.start, last.size)?.is_some() {
+            bail!("the ext4 journal still needs recovery after replay; not resizing");
+        }
+        if r.orphans_left {
+            p.log("Some deleted-but-open files remain; Linux finishes removing them at first boot".into());
+        }
+    }
     p.phase("Planning filesystem grow", 0);
     let plan = crate::fs::ext4grow::plan_grow(ws, last.start, new_size)?;
     p.log(format!("Partition {}: {} -> {}; {}", last.num, human(last.size), human(new_size), plan.summary()));
