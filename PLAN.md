@@ -67,3 +67,19 @@ src/
 ## Testing
 - Unit tests use synthetic disk images made in `temp` (no hardware needed).
 - Hardware tests need a **spare card the user names as safe to overwrite**. Writes only ever go to that card.
+
+## v0.4 research notes (2026-11-14)
+- Raspberry Pi OS trixie rootfs: 4 KiB blocks, 32768 blocks/group, 8144 inodes/group, 256-byte inodes,
+  features has_journal, ext_attr, resize_inode (150 reserved GDT blocks), dir_index, orphan_file, filetype,
+  extent, flex_bg (16 groups/flex), metadata_csum + metadata_csum_seed, sparse_super, large_file, dir_nlink,
+  extra_isize. NOT 64bit: 32-byte group descriptors (128 per block).
+- Grow 16 GB -> 64 GB: about 115 -> 476 groups, GDT 1 -> 4 blocks, taken from the reserved GDT blocks
+  (resize inode 7 bookkeeping must shrink accordingly). Backup superblock/GDT in sparse_super groups
+  (0, 1, powers of 3, 5, 7).
+- References: go-filesystems/ext4 (BSD-3, may port with notice): Grow() adds groups with in-group
+  metadata, fixes the partial last group, extends the resize inode, refreshes backups. Does NOT handle
+  the GDT outgrowing its blocks. e2fsprogs resize2fs + kernel fs/ext4/resize.c (GPL): reference only.
+- Checksums needed: crc32c superblock, group descriptor (crc32c, low 16 bits), block/inode bitmap
+  checksums in the descriptors, seed = s_checksum_seed (metadata_csum_seed).
+- Validation: Cygwin e2fsprogs 1.44.5 (predates orphan_file, so may complain about it), our own checks,
+  and finally booting the card in a Raspberry Pi.
