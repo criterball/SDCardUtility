@@ -529,19 +529,29 @@ fn dir_blocks(ov: &mut Overlay, s: &S, raw: &[u8], ino: u64) -> Result<Vec<(u64,
 /// Recompute a directory block's checksum (leaf tail or htree dx tail).
 fn dir_csum(b: &mut [u8], lblk: u64, index_dir: bool, seed: u32, ino: u64) -> Result<()> {
     let bs = b.len();
-    if g32(b, bs - 12) == 0 && g16(b, bs - 8) == 12 && b[bs - 6] == 0 && b[bs - 5] == 0xDE {
+    // htree root / interior nodes first: their unused dx-entry space can still hold the
+    // stale leaf checksum tail from before the directory was indexed, which would
+    // otherwise be mistaken for a real leaf tail.
+    let dx_co = if !index_dir {
+        None
+    } else if lblk == 0 {
+        Some(24 + b[29] as usize)
+    } else if g32(b, 0) == 0 && g16(b, 4) as usize == bs {
+        Some(8)
+    } else {
+        None
+    };
+    if dx_co.is_none()
+        && g32(b, bs - 12) == 0
+        && g16(b, bs - 8) == 12
+        && b[bs - 6] == 0
+        && b[bs - 5] == 0xDE
+    {
         let c = crc32c(seed, &b[..bs - 12]);
         p32(b, bs - 4, c as u64);
         return Ok(());
     }
-    if index_dir {
-        let co = if lblk == 0 {
-            24 + b[29] as usize
-        } else if g32(b, 0) == 0 && g16(b, 4) as usize == bs {
-            8
-        } else {
-            bail!("directory {ino} block {lblk}: no checksum tail");
-        };
+    if let Some(co) = dx_co {
         let (limit, count) = (g16(b, co) as usize, g16(b, co + 2) as usize);
         let tail = co + limit * 8;
         if count > limit || tail + 8 > bs {
@@ -975,6 +985,38 @@ pub fn shrink(ov: &mut Overlay, base: u64, slack: u64) -> Result<ShrinkResult> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A dx root whose unused entry space still holds the old leaf checksum tail (left over
+    /// from before the directory was indexed) must get the dx checksum, not a leaf one.
+    #[test]
+    fn dx_root_with_stale_leaf_tail() {
+        let bs = 4096usize;
+        let mut b = vec![0u8; bs];
+        p32(&mut b, 0, 2); // '.'
+        p16(&mut b, 4, 12);
+        b[6] = 1;
+        b[8] = b'.';
+        p32(&mut b, 12, 2); // '..'
+        p16(&mut b, 16, (bs - 12) as u64);
+        b[18] = 2;
+        b[20] = b'.';
+        b[21] = b'.';
+        b[29] = 8; // dx_root_info.info_length
+        let co = 32;
+        let limit = (bs - co - 8) / 8;
+        p16(&mut b, co, limit as u64);
+        p16(&mut b, co + 2, 3);
+        // stale leaf tail at bs-12: inode 0, rec_len 12, name_len 0, type 0xDE
+        p16(&mut b, bs - 8, 12);
+        b[bs - 5] = 0xDE;
+        let seed = 0x1234_5678;
+        dir_csum(&mut b, 0, true, seed, 42).unwrap();
+        let tail = co + limit * 8;
+        let mut c = crc32c(seed, &b[..co + 3 * 8]);
+        c = crc32c(c, &b[tail..tail + 4]);
+        c = crc32c(c, &[0u8; 4]);
+        assert_eq!(g32(&b, tail + 4), c as u64);
+    }
 
     /// Shrink a filesystem file into a new file, for checking with e2fsck:
     /// SDCU_SHRINK_FS=<in> SDCU_SHRINK_OUT=<out> [SDCU_SHRINK_SLACK_MB=<n>]
