@@ -9,6 +9,7 @@
 //!   rescue  <disk|image> <out.img>   (ddrescue-style, resumable via <out.img>.map)
 //!   carve   <disk|image> <out-folder>   (recover JPEG/PNG/MP4/MOV by content, read-only)
 //!   fatcheck <disk|image> [--repair]   (repair only on a card; undo file saved to the current folder)
+//!   expand  <disk> --yes   (grow the last partition + its ext4 to fill the card)
 //!   findparts <disk|image.img> [--deep]   (read-only lost-partition scan + proposed MBR preview)
 //! <disk> is the id shown by `list` (e.g. 4, "Disk 4", sdb, disk4).
 
@@ -242,6 +243,16 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
             ws.disk.write_aligned(rootoff, &b)?;
             ws.finish(&log)?;
             say!(format!("unlinked {want} (entries {k}..={i}); its clusters are now lost"));
+        }
+        Some("expand") => {
+            let d = a.get(1).ok_or_else(|| anyhow::anyhow!("expand <disk> --yes"))?;
+            if !has("--yes") {
+                bail!("expand rewrites the partition table and filesystem metadata: pass --yes to confirm");
+            }
+            let disk = find_disk(d)?;
+            let p = job::spawn(true, move |p| job::expand_card(disk, p));
+            let m = wait(&p, out)?;
+            say!(m);
         }
         Some("findparts") => {
             let t = a.get(1).ok_or_else(|| anyhow::anyhow!("findparts <disk|image> [--deep]"))?;

@@ -1,6 +1,8 @@
 //! Filesystem probing for one partition.
 
 pub mod exfat;
+pub mod ext4csum;
+pub mod ext4grow;
 pub mod ext4;
 pub mod fat;
 

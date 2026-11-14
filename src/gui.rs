@@ -812,8 +812,8 @@ impl App {
             }
         }
         ui.add_enabled_ui(!busy, |ui| {
-            ui.add_enabled(false, egui::Checkbox::new(&mut self.r_expand, "Expand last partition to fill the card"))
-                .on_disabled_hover_text("Coming in the next build. Raspberry Pi OS grows its root partition on first boot.");
+            ui.checkbox(&mut self.r_expand, "Expand last partition to fill the card (ext4, e.g. Raspberry Pi OS)")
+                .on_hover_text("After writing, grows the last partition and its ext4 filesystem to use the whole card, then checks it. Raspberry Pi OS can also do this itself on first boot.");
             ui.checkbox(&mut self.r_verify, "Verify card after writing");
         });
         ui.add_space(8.0);

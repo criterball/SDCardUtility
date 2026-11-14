@@ -603,7 +603,7 @@ pub fn restore(o: RestoreOpts, p: &Progress) -> Result<String> {
         fix_gpt(&mut ws, p)?;
     }
     if o.expand {
-        p.log("Note: expanding the last partition is not available in this build yet; Raspberry Pi OS grows its root partition on first boot.".into());
+        expand_last(&mut ws, p)?;
     }
     ws.finish(&log)?;
     Ok(format!("Restore complete: {} written to {}", human(size), o.disk.id))
@@ -969,4 +969,85 @@ pub fn fat_check(d: DiskInfo, repair: bool, undo_dir: PathBuf, p: &Progress) -> 
     let mut kinds: Vec<&String> = fixes.iter().map(|f| &f.0).collect();
     kinds.dedup();
     Ok(format!("{} repair(s) applied. Re-check: {after}", kinds.len()))
+}
+
+
+/// Write `data` at any byte offset through sector-aligned read-modify-write.
+fn write_any(ws: &mut disk::WriteSession, off: u64, data: &[u8]) -> Result<()> {
+    let sec = ws.disk.sector;
+    let a = off / sec * sec;
+    let e = (off + data.len() as u64).next_multiple_of(sec);
+    let mut b = AlignedBuf::new((e - a) as usize);
+    if a != off || e != off + data.len() as u64 {
+        ws.disk.read_aligned(a, &mut b)?;
+    }
+    b[(off - a) as usize..(off - a) as usize + data.len()].copy_from_slice(data);
+    ws.disk.write_aligned(a, &b)
+}
+
+/// Grow the last (MBR, primary) partition and its ext4 filesystem to fill the card.
+/// The partition entry is enlarged first, then the filesystem, so an interruption
+/// never leaves a filesystem bigger than its partition. Everything is re-checked after.
+pub fn expand_last(ws: &mut disk::WriteSession, p: &Progress) -> Result<String> {
+    let t = partition::parse(ws)?;
+    if t.scheme != Scheme::Mbr {
+        bail!("expanding is only supported on MBR cards (Raspberry Pi OS uses MBR)");
+    }
+    let Some(last) = t.parts.iter().filter(|x| !x.container).max_by_key(|x| x.start).cloned() else {
+        bail!("no partition to expand");
+    };
+    if last.num > 4 {
+        bail!("the last partition is a logical partition; expanding those is not supported");
+    }
+    let disk_size = ws.disk.size.min((u32::MAX as u64) * 512);
+    let new_size = (disk_size - last.start) / 4096 * 4096;
+    if new_size < last.size + (16 << 20) {
+        let m = "the last partition already fills the card; nothing to expand".to_string();
+        p.log(m.clone());
+        return Ok(m);
+    }
+    p.phase("Planning filesystem grow", 0);
+    let plan = crate::fs::ext4grow::plan_grow(ws, last.start, new_size)?;
+    p.log(format!("Partition {}: {} -> {}; {}", last.num, human(last.size), human(new_size), plan.summary()));
+    // 1. partition entry
+    let mut mbr = vec![0u8; 512];
+    ws.read_at(0, &mut mbr)?;
+    partition::mbr_set_size(&mut mbr, (last.num - 1) as usize, (new_size / 512) as u32);
+    write_any(ws, 0, &mbr)?;
+    ws.disk.flush()?;
+    // 2. filesystem
+    p.phase("Growing ext4 filesystem", plan.bytes());
+    crate::fs::ext4grow::apply(&plan, &mut |off, d| {
+        p.check()?;
+        write_any(ws, off, d)?;
+        p.add(d.len() as u64);
+        Ok(())
+    })?;
+    ws.disk.flush()?;
+    ws.disk.drop_cache();
+    // 3. verify
+    p.phase("Checking grown filesystem", 0);
+    let bad = crate::fs::ext4grow::check(ws, last.start)?;
+    if !bad.is_empty() {
+        for b in &bad {
+            p.log(format!("  problem: {b}"));
+        }
+        bail!("the grown filesystem failed its consistency check ({} problem(s))", bad.len());
+    }
+    p.log("Grown filesystem checked: all checksums, bitmaps, counts and backups consistent".into());
+    Ok(format!("Expanded partition {} to {} ({})", last.num, human(new_size), plan.summary()))
+}
+
+/// Standalone expand of a card that already holds an image.
+pub fn expand_card(d: DiskInfo, p: &Progress) -> Result<String> {
+    let now = disk::list_disks()?;
+    if !now.iter().any(|x| x.path == d.path && x.size == d.size) {
+        bail!("card changed or was removed — refresh and select it again");
+    }
+    p.phase("Preparing card", 0);
+    let log = |s: String| p.log(s);
+    let mut ws = disk::open_write_in_place(&d, &log)?;
+    let r = expand_last(&mut ws, p);
+    ws.finish(&log)?;
+    r
 }
