@@ -15,6 +15,7 @@ mod fs;
 mod gui;
 mod image;
 mod job;
+mod overlay;
 mod partition;
 mod rescue;
 mod rescuemap;

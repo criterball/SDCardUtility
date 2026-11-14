@@ -62,7 +62,7 @@ src/
 - **v0.1** (done): list cards, backup to `.img.gz` (used blocks only, auto-naming), restore + verify, GPT backup header fix-up.
 - **v0.2 Diagnostics** (done): card info, surface scan, quick fake check, full capacity test, speed benchmark.
 - **v0.3 Recovery** (done; GUI: Recovery tab): rescue imaging (done Nov 14: backup Rescue mode `rescue.rs`; two-pass resumable Rescue image with ddrescue map `rescuemap.rs`), lost-partition recovery (finder + MBR rebuild with undo file done Nov 14, `findpart.rs`), FAT check + safe repairs incl. lost chains -> FOUND.nnn\FILEnnnn.CHK (done Nov 14, `fatcheck.rs`; exFAT check `exfatcheck.rs`), file carving (done Nov 14, `carve.rs`: JPEG/PNG/MP4/MOV), SD-spec formatting (done Nov 14, `sdformat.rs`: FAT32 ≤32 GB / exFAT above, BU-aligned, quick or full erase).
-- **v0.4 Resize**: `.img.xz` input (done Nov 14); expand on restore / grow (done Nov 14, `ext4grow.rs`, hardware-tested 16 -> 64 GB); offline journal replay before growing (done Nov 14, `jbd2.rs`, hardware-tested); ext4 shrink for smaller cards (TODO); boot test of a grown card in a Pi (TODO).
+- **v0.4 Resize**: `.img.xz` input (done Nov 14); expand on restore / grow (done Nov 14, `ext4grow.rs`, hardware-tested 16 -> 64 GB); offline journal replay before growing (done Nov 14, `jbd2.rs`, hardware-tested); ext4 shrink for smaller cards (WIP Nov 14: `overlay.rs` copy-on-write view + `ext4shrink.rs`; PiHole 15.39 -> 3.89 GB passes our check, e2fsck 1.44.5 clean except 2 renumbered htree dirs whose dx-root checksum is wrong (new inodes 18385/41217, old 262804/266336); not wired into backup/GUI yet); boot test of a grown card in a Pi (TODO).
 
 ## Testing
 - Unit tests use synthetic disk images made in `temp` (no hardware needed).
