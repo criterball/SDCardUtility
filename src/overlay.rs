@@ -23,6 +23,12 @@ impl<'a> Overlay<'a> {
         Self { lower, pages: BTreeMap::new(), remaps: BTreeMap::new() }
     }
 
+    /// Forget every write and remap: the view reads the device as it is again.
+    pub fn discard(&mut self) {
+        self.pages.clear();
+        self.remaps.clear();
+    }
+
     /// Bytes held in memory by written pages.
     pub fn dirty_bytes(&self) -> u64 {
         self.pages.len() as u64 * PS

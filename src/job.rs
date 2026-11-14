@@ -92,6 +92,71 @@ pub struct BackupOpts {
     pub verify: bool,
     /// Rescue mode for failing cards: read around errors, zero-fill unreadable sectors.
     pub rescue: bool,
+    /// Shrink the last ext4 partition to its minimum (in memory only) so the image fits
+    /// smaller cards.
+    pub shrink: bool,
+}
+
+/// Extra free space kept in a shrunk filesystem.
+const SHRINK_SLACK: u64 = 64 << 20;
+
+/// Shrink the last partition's ext4 inside `ov` (the card itself is never written) and
+/// patch its MBR entry. Returns the analysis of the shrunk view, or None when there is
+/// nothing to shrink. On error `ov` may hold partial changes; the caller discards them.
+fn shrink_last(ov: &mut crate::overlay::Overlay, a: &Analysis, model: &str, p: &Progress) -> Result<Option<(Analysis, String)>> {
+    if a.table.scheme != Scheme::Mbr {
+        p.log("Shrink: only MBR cards are supported (Raspberry Pi OS uses MBR); not shrinking".into());
+        return Ok(None);
+    }
+    let Some((i, last)) = a.table.parts.iter().enumerate().filter(|(_, x)| !x.container).max_by_key(|(_, x)| x.start) else {
+        return Ok(None);
+    };
+    let last = last.clone();
+    if a.fs[i].kind != "ext4" {
+        p.log(format!("Shrink: the last partition is {}, not ext4; not shrinking", a.fs[i].kind));
+        return Ok(None);
+    }
+    if last.num > 4 {
+        p.log("Shrink: the last partition is a logical partition; not shrinking".into());
+        return Ok(None);
+    }
+    p.phase("Checking ext4 journal", 0);
+    if let Some(r) = crate::fs::jbd2::plan_replay(ov, last.start, last.size)? {
+        p.log(format!(
+            "Replaying ext4 journal in memory: {} transaction(s), {} block(s), {} revoked",
+            r.transactions, r.blocks, r.revoked
+        ));
+        for (off, d) in &r.writes {
+            p.check()?;
+            ov.write_at(*off, d)?;
+        }
+        if crate::fs::jbd2::plan_replay(ov, last.start, last.size)?.is_some() {
+            bail!("the ext4 journal still needs recovery after replay");
+        }
+    }
+    p.phase("Shrinking ext4 in memory (the card is not written)", 0);
+    let t = Instant::now();
+    let r = crate::fs::ext4shrink::shrink(ov, last.start, SHRINK_SLACK)?;
+    p.check()?;
+    p.phase("Checking shrunk filesystem", 0);
+    let bad = crate::fs::ext4grow::check(ov, last.start)?;
+    if !bad.is_empty() {
+        for b in bad.iter().take(20) {
+            p.log(format!("  problem: {b}"));
+        }
+        bail!("the shrunk filesystem failed its consistency check ({} problem(s))", bad.len());
+    }
+    let mut mbr = vec![0u8; 512];
+    ov.read_at(0, &mut mbr)?;
+    partition::mbr_set_size(&mut mbr, (last.num - 1) as usize, (r.new_size() / 512) as u32);
+    ov.write_at(0, &mbr)?;
+    let a2 = analyze(ov, model)?;
+    if a2.image_end >= a.image_end {
+        bail!("internal: the shrunk image is not smaller");
+    }
+    let msg = format!("Partition {}: {} ({:.1}s)", last.num, r.summary(), t.elapsed().as_secs_f64());
+    p.log(msg.clone());
+    Ok(Some((a2, msg)))
 }
 
 pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
@@ -108,8 +173,28 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
     if o.rescue {
         p.log("Rescue mode: read errors are retried sector by sector; unreadable sectors are stored as zeros".into());
     }
-    let a = analyze(&mut dev, &o.disk.model)?;
+    let mut a = analyze(&mut dev, &o.disk.model)?;
     log_analysis(&a, p);
+    // Everything below reads through a copy-on-write view; only a shrink changes it.
+    let mut ov = crate::overlay::Overlay::new(&mut dev);
+    let mut shrunk = false;
+    if o.shrink && o.rescue {
+        p.log("Shrink is not used in Rescue mode (unreadable sectors could hide filesystem data)".into());
+    } else if o.shrink {
+        match shrink_last(&mut ov, &a, &o.disk.model, p) {
+            Ok(Some((a2, _))) => {
+                p.log(format!("Image shrunk: {} -> {}", human(a.image_end), human(a2.image_end)));
+                a = a2;
+                shrunk = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                p.check()?;
+                ov.discard();
+                p.log(format!("Not shrinking: {e:#}. The backup is made at full size instead."));
+            }
+        }
+    }
     let ranges = if o.skip_free {
         a.used.clone()
     } else {
@@ -145,7 +230,7 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
         let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>>>(6);
         let end = a.image_end;
         let ranges = &ranges;
-        let dev = &mut dev;
+        let dev = &mut ov;
         let reader = s.spawn(move || {
             let mut off = 0u64;
             while off < end {
@@ -187,6 +272,7 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
     std::fs::rename(&part, &o.out).context("rename finished image")?;
     let raw = hex(&raw_hash.finalize());
 
+    drop(ov);
     let meta = ImageMeta {
         tool: "SDCardUtility".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -204,6 +290,7 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
         used: ranges.0.clone(),
         min_restore_size: a.image_end,
         bad: dev.bad().0.clone(),
+        shrunk,
     };
     if o.rescue {
         let b = dev.bad();
@@ -229,8 +316,9 @@ pub fn backup(o: BackupOpts, p: &Progress) -> Result<String> {
         verify_image(&o.out, &raw, a.image_end, p)?;
     }
     Ok(format!(
-        "Backup complete: {} image stored in {} ({})",
+        "Backup complete: {} image{} stored in {} ({})",
         human(a.image_end),
+        if shrunk { " (shrunk)" } else { "" },
         human(gz_size),
         name
     ))
@@ -1071,4 +1159,34 @@ pub fn expand_card(d: DiskInfo, p: &Progress) -> Result<String> {
     let r = expand_last(&mut ws, p);
     ws.finish(&log)?;
     r
+}
+
+#[cfg(test)]
+mod shrink_backup_tests {
+    use super::*;
+
+    /// Back up a whole-disk image file with shrinking (no hardware):
+    /// SDCU_BACKUP_DISK=<disk.img> SDCU_BACKUP_OUT=<out.img.gz>
+    #[test]
+    #[ignore]
+    fn backup_image_file_shrunk() {
+        let (Ok(inp), Ok(out)) = (std::env::var("SDCU_BACKUP_DISK"), std::env::var("SDCU_BACKUP_OUT")) else { return };
+        let size = std::fs::metadata(&inp).unwrap().len();
+        let disk = DiskInfo {
+            path: inp.clone(),
+            id: "test".into(),
+            model: "TestImage".into(),
+            size,
+            sector: 512,
+            bus: "file".into(),
+            mounts: vec![],
+        };
+        let p = Progress::new(true);
+        let opts = BackupOpts { disk, out: PathBuf::from(&out), skip_free: true, verify: true, rescue: false, shrink: true };
+        let m = backup(opts, &p).unwrap();
+        eprintln!("{m}");
+        let meta = image::load_meta(Path::new(&out)).unwrap();
+        assert!(meta.shrunk, "image was not shrunk");
+        assert!(meta.image_size < size);
+    }
 }

@@ -68,6 +68,7 @@ pub struct App {
     b_skip_free: bool,
     b_verify: bool,
     b_rescue: bool,
+    b_shrink: bool,
     // restore
     r_image: Option<PathBuf>,
     r_meta: Option<ImageMeta>,
@@ -171,6 +172,7 @@ impl App {
             b_skip_free: true,
             b_verify: true,
             b_rescue: false,
+            b_shrink: false,
             r_image: None,
             r_meta: None,
             r_size: None,
@@ -710,6 +712,8 @@ impl App {
             ui.checkbox(&mut self.b_verify, "Verify image after backup");
             ui.checkbox(&mut self.b_rescue, "Rescue mode — for a failing card: read around errors, store unreadable sectors as zeros")
                 .on_hover_text("Slower on damaged areas. The log and the .json sidecar list every unreadable range.");
+            ui.checkbox(&mut self.b_shrink, "Shrink Linux partition to its minimum — the image also fits smaller cards")
+                .on_hover_text("PiShrink-style: the last ext4 partition is shrunk in memory on its way into the image (the card itself is never written). Tick \"Expand\" when restoring to get the space back. Falls back to a normal backup if the filesystem cannot be shrunk.");
             ui.add_space(4.0);
             egui::Grid::new("bout").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label("Save to folder");
@@ -742,7 +746,7 @@ impl App {
             ui.colored_label(AMBER, format!("{} already exists and will be replaced.", out.display()));
         }
         if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(17.0)).min_size(egui::vec2(180.0, 36.0))).clicked() {
-            let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify, rescue: self.b_rescue };
+            let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify, rescue: self.b_rescue, shrink: self.b_shrink };
             self.job_name = "Backup".into();
             self.last = None;
             self.job = Some(job::spawn(false, move |p| job::backup(opts, p)));
@@ -815,6 +819,9 @@ impl App {
             ui.checkbox(&mut self.r_expand, "Expand last partition to fill the card (ext4, e.g. Raspberry Pi OS)")
                 .on_hover_text("After writing, grows the last partition and its ext4 filesystem to use the whole card, then checks it. Raspberry Pi OS can also do this itself on first boot.");
             ui.checkbox(&mut self.r_verify, "Verify card after writing");
+            if self.r_meta.as_ref().is_some_and(|m| m.shrunk) && !self.r_expand {
+                ui.colored_label(AMBER, "This image was shrunk: tick Expand to use the whole card.");
+            }
         });
         ui.add_space(8.0);
         let ready = self.r_image.is_some() && target.is_some() && fits && !busy;

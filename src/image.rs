@@ -32,6 +32,10 @@ pub struct ImageMeta {
     /// Rescue backups: byte ranges that could not be read and are zeros in the image.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bad: Vec<(u64, u64)>,
+    /// The last ext4 partition was shrunk to its minimum; expanding on restore gives the
+    /// space back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shrunk: bool,
 }
 
 pub fn meta_path(img: &Path) -> PathBuf {

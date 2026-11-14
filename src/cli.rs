@@ -1,7 +1,7 @@
 //! Hidden developer/test command line:  SDCardUtility --cli <command> ... [--log file]
 //!   list
 //!   analyze <disk|image.img>
-//!   backup  <disk> <out.img.gz> [--full] [--no-verify] [--rescue]
+//!   backup  <disk> <out.img.gz> [--full] [--no-verify] [--rescue] [--shrink]
 //!   restore <image> <disk> --yes-erase [--no-verify]
 //!   format  <disk> --yes-erase [--fat32|--exfat] [--label NAME] [--overwrite]   (SD-spec quick format)
 //!   rebuild-table <disk> --yes [--deep]   (scan, save old sector 0 next to the exe's cwd, write new MBR)
@@ -297,7 +297,7 @@ fn exec(a: &[String], out: &mut Vec<String>) -> Result<()> {
         }
         Some("backup") => {
             let (Some(d), Some(o)) = (a.get(1), a.get(2)) else { bail!("backup <disk> <out.img.gz>") };
-            let opts = job::BackupOpts { disk: find_disk(d)?, out: PathBuf::from(o), skip_free: !has("--full"), verify: !has("--no-verify"), rescue: has("--rescue") };
+            let opts = job::BackupOpts { disk: find_disk(d)?, out: PathBuf::from(o), skip_free: !has("--full"), verify: !has("--no-verify"), rescue: has("--rescue"), shrink: has("--shrink") };
             let p = job::spawn(true, move |p| job::backup(opts, p));
             let m = wait(&p, out)?;
             say!(m);

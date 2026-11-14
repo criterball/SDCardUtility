@@ -29,12 +29,14 @@ Backup analyses the card, detects the OS and shows how much data will really be 
   - Safety: if an ext4 journal needs recovery, or an exFAT volume is marked dirty (the card was pulled without a clean shutdown), that partition is copied in full.
   - Auto-naming from `/etc/os-release` and `/etc/rpi-issue`, e.g. `RaspberryPiOS_trixie_2026-11-13.img.gz`. Falls back to the volume label, then the card model. The name is editable.
   - Writes a `.json` sidecar (layout, data map, SHA-256) and a `.sha256` file. Optional verify pass.
+  - **Shrink** (PiShrink-style, optional): the last ext4 partition is shrunk to its minimum plus 64 MB, so the image fits a smaller card. It all happens in memory on the way into the image; the card is still only read. A journal that needs recovery is replayed first (in memory too). The shrunk filesystem is checked before anything is written; if it can't be shrunk, a normal backup is made instead. MBR cards only (Raspberry Pi OS uses MBR); not used in Rescue mode.
   - **Rescue mode** for failing cards: read errors are retried in smaller pieces, then sector by sector; sectors that still can't be read are stored as zeros and listed in the log and the sidecar. It stops with a clear message if the card stops responding altogether (32 MB unreadable in a row).
 - **Restore**: `.img.gz` (from this app or Raspberry Pi Imager-compatible gzip), `.img.xz` (as downloaded from raspberrypi.com, streamed without extracting first) or plain `.img`.
   - Locks and dismounts the card's volumes and clears the old table. The partition table is written last.
   - Uses the sidecar's data map to skip free space, which makes restores faster.
   - Reads the card back and checks it against the image's SHA-256.
   - Rebuilds the GPT backup header at the end of a different-size card.
+  - **Expand** (a checkbox, asked each time): grows the last partition and its ext4 filesystem to fill a larger card, after replaying the ext4 journal if needed, then checks it. Use it to get the space back after restoring a shrunk image.
 
 ## Diagnostics
 - Card info: exact size, write-protect state, reader details, and card ID registers (Linux native slots).
@@ -51,8 +53,7 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 - **Format (SD specification)**: one FAT32 partition for cards up to 32 GB, exFAT above that. It's laid out like the official SD Card Formatter: 4/16/32/64 MB boundary units, 32 KB (FAT32) or 128 KB (exFAT) clusters, and filesystem areas aligned to the card's erase blocks. It's a quick format by default; **Full erase** overwrites every sector with zeros first. Everything written is read back and checked.
 
 ## Not yet implemented
-- Shrinking ext4 so an image fits a smaller card (planned for v0.4).
-- Expanding the last partition on a larger card (planned for v0.4; Raspberry Pi OS expands itself on first boot).
+- Shrinking or expanding a GPT card, or a logical last partition (MBR primary partitions only).
 - Rebuilding the partition table of a GPT card (MBR cards only for now).
 - Photo/video recovery of fragmented files (each file must be stored in one piece).
 - exFAT repair beyond the boot region and the clean flag (other exFAT problems are reported only).
