@@ -327,37 +327,42 @@ pub fn plan_grow(dev: &mut dyn BlockDev, base: u64, new_size: u64) -> Result<Gro
         writes.push(W::Data(ioff, inode));
     }
 
-    // 3b. orphan_file: inodes waiting in the orphan file are marked by
-    // i_dtime == s_inodes_count. The inode count changes, so move the marker along.
-    let orphan_ino = get32(&sb0.raw, 0x280);
+    // 3b. Inodes waiting for orphan processing carry the marker i_dtime == s_inodes_count
+    // (deleted, links 0). Old orphan-list code reads any i_dtime below the inode count as a
+    // "next orphan" pointer, so the marker must follow the new count. Not every marked inode
+    // is still listed in the orphan file, so scan the used part of every old inode table.
+    // A real deletion time can never be this small, so nothing else is touched.
     let (old_icount, new_icount) = (get32(&sb0.raw, 0x00), new_groups * ipg);
-    if orphan_ino != 0 && old_icount != new_icount {
-        let fs = super::ext4::Ext4::open(dev, base, new_size)?.ok_or_else(|| anyhow::anyhow!("ext4 reopen failed"))?;
-        let map = fs.block_map(dev, orphan_ino)?;
-        let per_block = (bs as usize - 8) / 4;
-        let mut blk = vec![0u8; bs as usize];
-        let mut fixed = 0;
-        for &(_, phys, len) in &map {
-            for k in 0..len {
-                dev.read_at(base + (phys + k) * bs, &mut blk)?;
-                for e in 0..per_block {
-                    let ino = get32(&blk, e * 4) as u32;
-                    if ino == 0 || ino as u64 > old_icount {
-                        continue;
+    if old_icount != new_icount {
+        let mut table = vec![0u8; (itb * bs) as usize];
+        for g in 0..old_groups as usize {
+            let d = &gdt[g * ds..(g + 1) * ds];
+            let flags = get16(d, 0x12);
+            if csum && flags & 1 != 0 {
+                continue; // INODE_UNINIT: no inodes in use
+            }
+            let unused = if csum { get16(d, 0x1C) | if ds >= 64 { get16(d, 0x32) << 16 } else { 0 } } else { 0 };
+            let used = ipg.saturating_sub(unused);
+            if used == 0 {
+                continue;
+            }
+            let it = get32(d, 0x08) | if ds >= 64 { get32(d, 0x28) << 32 } else { 0 };
+            let len = (used * isz) as usize;
+            let off0 = base + it * bs;
+            dev.read_at(off0, &mut table[..len.div_ceil(512) * 512])?;
+            for k in 0..used as usize {
+                let raw = &table[k * isz as usize..(k + 1) * isz as usize];
+                if get32(raw, 0x14) == old_icount && get16(raw, 0x1A) == 0 {
+                    let ino = (g as u64 * ipg + k as u64 + 1) as u32;
+                    let mut inode = raw.to_vec();
+                    put32(&mut inode, 0x14, new_icount);
+                    if csum {
+                        cs::set_inode_csum(&sb0, ino, &mut inode);
                     }
-                    let (off, mut inode) = cs::read_inode(dev, base, &sb0, &gdt, ino)?;
-                    if get32(&inode, 0x14) == old_icount {
-                        put32(&mut inode, 0x14, new_icount);
-                        if csum {
-                            cs::set_inode_csum(&sb0, ino, &mut inode);
-                        }
-                        writes.push(W::Data(off, inode));
-                        fixed += 1;
-                    }
+                    writes.push(W::Data(off0 + k as u64 * isz, inode));
                 }
             }
         }
-        let _ = fixed;
     }
 
     // 4. superblock counts
