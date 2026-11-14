@@ -144,9 +144,12 @@ pub fn plan_grow(dev: &mut dyn BlockDev, base: u64, new_size: u64) -> Result<Gro
     if get16(&sb0.raw, 0x3A) & 1 == 0 || get16(&sb0.raw, 0x3A) & 2 != 0 {
         bail!("ext4 was not cleanly unmounted (or has errors); not resizing it");
     }
-    if incompat & INCOMPAT_RECOVER != 0 || ro & RO_ORPHAN_PRESENT != 0 {
-        bail!("ext4 journal or orphan list needs recovery; boot the card once, then resize");
+    if incompat & INCOMPAT_RECOVER != 0 {
+        bail!("the ext4 journal needs to be replayed first");
     }
+    // Orphans (files deleted while open) are fine: growing never touches those inodes,
+    // and the kernel finishes deleting them at the next mount as usual.
+    let _ = ro & RO_ORPHAN_PRESENT;
     if incompat & INCOMPAT_META_BG != 0 || ro & RO_BIGALLOC != 0 || compat & COMPAT_SPARSE_SUPER2 != 0 {
         bail!("this ext4 layout (meta_bg / bigalloc / sparse_super2) is not supported for resizing");
     }
@@ -322,6 +325,39 @@ pub fn plan_grow(dev: &mut dyn BlockDev, base: u64, new_size: u64) -> Result<Gro
             cs::set_inode_csum(&sb, 7, &mut inode);
         }
         writes.push(W::Data(ioff, inode));
+    }
+
+    // 3b. orphan_file: inodes waiting in the orphan file are marked by
+    // i_dtime == s_inodes_count. The inode count changes, so move the marker along.
+    let orphan_ino = get32(&sb0.raw, 0x280);
+    let (old_icount, new_icount) = (get32(&sb0.raw, 0x00), new_groups * ipg);
+    if orphan_ino != 0 && old_icount != new_icount {
+        let fs = super::ext4::Ext4::open(dev, base, new_size)?.ok_or_else(|| anyhow::anyhow!("ext4 reopen failed"))?;
+        let map = fs.block_map(dev, orphan_ino)?;
+        let per_block = (bs as usize - 8) / 4;
+        let mut blk = vec![0u8; bs as usize];
+        let mut fixed = 0;
+        for &(_, phys, len) in &map {
+            for k in 0..len {
+                dev.read_at(base + (phys + k) * bs, &mut blk)?;
+                for e in 0..per_block {
+                    let ino = get32(&blk, e * 4) as u32;
+                    if ino == 0 || ino as u64 > old_icount {
+                        continue;
+                    }
+                    let (off, mut inode) = cs::read_inode(dev, base, &sb0, &gdt, ino)?;
+                    if get32(&inode, 0x14) == old_icount {
+                        put32(&mut inode, 0x14, new_icount);
+                        if csum {
+                            cs::set_inode_csum(&sb0, ino, &mut inode);
+                        }
+                        writes.push(W::Data(off, inode));
+                        fixed += 1;
+                    }
+                }
+            }
+        }
+        let _ = fixed;
     }
 
     // 4. superblock counts
@@ -546,5 +582,31 @@ mod tests {
         assert_eq!(fs.blocks, plan.new_blocks);
         assert!(fs.read_path(&mut dev, "/etc/os-release", 65536).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Grow a filesystem file in place for checking with e2fsck afterwards:
+    /// SDCU_GROW_FS=<file> SDCU_GROW_OFF=<fs byte offset> SDCU_GROW_TO=<new total file bytes>
+    #[test]
+    #[ignore]
+    fn grow_fs_file() {
+        let (Ok(path), Ok(off), Ok(to)) = (std::env::var("SDCU_GROW_FS"), std::env::var("SDCU_GROW_OFF"), std::env::var("SDCU_GROW_TO")) else { return };
+        let (off, to): (u64, u64) = (off.parse().unwrap(), to.parse().unwrap());
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f.set_len(to).unwrap();
+        drop(f);
+        let mut dev = crate::device::FileDev::open(std::path::Path::new(&path)).unwrap();
+        let plan = plan_grow(&mut dev, off, to - off).unwrap();
+        eprintln!("{}", plan.summary());
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        apply(&plan, &mut |o, d| {
+            f.seek(SeekFrom::Start(o))?;
+            f.write_all(d)?;
+            Ok(())
+        })
+        .unwrap();
+        drop(f);
+        let mut dev = crate::device::FileDev::open(std::path::Path::new(&path)).unwrap();
+        let bad = check(&mut dev, off).unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 }

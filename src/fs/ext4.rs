@@ -222,6 +222,18 @@ impl Ext4 {
         Ok(b)
     }
 
+    /// Block map of an extent-mapped inode: Vec<(logical, physical, len)>, sorted.
+    pub fn block_map(&self, dev: &mut dyn BlockDev, ino: u64) -> Result<Vec<(u64, u64, u64)>> {
+        let inode = self.read_inode(dev, ino)?;
+        if le32(&inode, 0x20) & INODE_EXTENTS_FL == 0 {
+            bail!("inode {ino} is not extent-mapped");
+        }
+        let mut map = Vec::new();
+        self.extents(dev, &inode[0x28..0x28 + 60], 0, &mut map)?;
+        map.sort_unstable();
+        Ok(map)
+    }
+
     /// Map logical file blocks to physical blocks: Vec<(logical, physical, len)>.
     fn extents(&self, dev: &mut dyn BlockDev, node: &[u8], depth_guard: u32, out: &mut Vec<(u64, u64, u64)>) -> Result<()> {
         if le16(node, 0) != 0xF30A || depth_guard > 8 {

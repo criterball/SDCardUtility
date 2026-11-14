@@ -5,6 +5,7 @@ pub mod ext4csum;
 pub mod ext4grow;
 pub mod ext4;
 pub mod fat;
+pub mod jbd2;
 
 use crate::device::BlockDev;
 use crate::partition::Part;
