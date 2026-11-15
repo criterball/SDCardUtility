@@ -20,6 +20,7 @@ mod partition;
 mod rescue;
 mod rescuemap;
 mod sdformat;
+mod theme;
 mod util;
 
 fn main() {

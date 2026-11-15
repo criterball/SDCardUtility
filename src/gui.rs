@@ -5,7 +5,8 @@ use crate::disk::{self, DiskInfo};
 use crate::image::{self, ImageMeta};
 use crate::job::{self, Progress};
 use crate::util::{human, human_duration};
-use eframe::egui::{self, Color32, RichText};
+use crate::theme::{self, amber, green, red};
+use eframe::egui::{self, RichText};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ enum Tab {
     Restore,
     Diagnostics,
     Recovery,
+    Settings,
 }
 
 fn spawn_analysis(d: DiskInfo) -> Shared<Result<Analysis, String>> {
@@ -108,11 +110,17 @@ pub struct App {
     job_name: String,
     last: Option<Result<String, String>>,
     log: Vec<String>,
+    // settings
+    settings: theme::Settings,
+    sys_fonts: Vec<theme::SysFont>,
+    /// Problem with the chosen font (the built-in one is used instead).
+    font_err: Option<String>,
+    /// Result of the last save.
+    settings_saved: Option<Result<PathBuf, String>>,
+    /// Tab of the running job (stays reachable while other tabs are locked).
+    job_tab: Option<Tab>,
 }
 
-const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
-const RED: Color32 = Color32::from_rgb(235, 90, 80);
-const AMBER: Color32 = Color32::from_rgb(240, 180, 60);
 
 fn default_folder() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -147,17 +155,10 @@ impl Start {
 
 impl App {
     fn new(cc: &eframe::CreationContext, start: Start) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        for (ts, f) in style.text_styles.iter_mut() {
-            f.size = match ts {
-                egui::TextStyle::Heading => 22.0,
-                egui::TextStyle::Small => 11.0,
-                _ => 14.5,
-            };
-        }
-        cc.egui_ctx.set_style(style);
+        let settings = theme::Settings::load();
+        let sys_fonts = theme::find_system_fonts();
+        theme::apply_style(&cc.egui_ctx, &settings);
+        let font_err = theme::apply_font(&cc.egui_ctx, &settings.font, &sys_fonts).err();
         let mut app = App {
             tab: Tab::Backup,
             elevated: disk::is_elevated(),
@@ -207,6 +208,11 @@ impl App {
             job_name: String::new(),
             last: None,
             log: vec![],
+            settings,
+            sys_fonts,
+            font_err,
+            settings_saved: None,
+            job_tab: None,
         };
         app.refresh();
         match start.tab.as_deref() {
@@ -216,6 +222,7 @@ impl App {
             }
             Some("diagnostics") => app.tab = Tab::Diagnostics,
             Some("recovery") => app.tab = Tab::Recovery,
+            Some("settings") => app.tab = Tab::Settings,
             _ => {}
         }
         if let Some(f) = start.folder {
@@ -286,28 +293,25 @@ impl App {
         let det = self.d_details.clone().unwrap_or_default();
         egui::Grid::new("dinfo").num_columns(2).spacing([18.0, 5.0]).striped(true).show(ui, |ui| {
             ui.label("Model");
-            ui.label(&d.model);
+            ui.add(egui::Label::new(&d.model).wrap());
             ui.end_row();
             ui.label("Device");
-            ui.label(format!("{}  ({})", d.id, d.path));
+            ui.add(egui::Label::new(format!("{}  ({})", d.id, d.path)).wrap());
             ui.end_row();
             ui.label("Connection");
             ui.label(&d.bus);
             ui.end_row();
             ui.label("Reported size");
-            ui.label(format!("{}  ({} bytes, {} sectors of {} bytes)", human(d.size), group_digits(d.size), group_digits(d.size / d.sector.max(1) as u64), d.sector));
+            ui.add(egui::Label::new(format!("{}  ({} bytes, {} sectors of {} bytes)", human(d.size), group_digits(d.size), group_digits(d.size / d.sector.max(1) as u64), d.sector)).wrap());
             ui.end_row();
             ui.label("Mounted as");
             ui.label(if d.mounts.is_empty() { "not mounted".to_string() } else { d.mounts.join("  ") });
             ui.end_row();
             ui.label("Write protection");
             match det.read_only {
-                Some(false) => ui.colored_label(GREEN, "Writable"),
-                Some(true) => ui.colored_label(
-                    RED,
-                    "READ-ONLY. Either the lock switch on the card/adapter is set, or the card has worn out and locked itself \
-                     to protect your data. If it isn't the switch: back the card up now, then replace it.",
-                ),
+                Some(false) => ui.colored_label(green(), "Writable"),
+                Some(true) => ui.add(egui::Label::new(RichText::new("READ-ONLY. Either the lock switch on the card/adapter is set, or the card has worn out and locked itself \
+                     to protect your data. If it isn't the switch: back the card up now, then replace it.").color(red())).wrap()),
                 None => ui.label("unknown"),
             };
             ui.end_row();
@@ -320,7 +324,7 @@ impl App {
         ui.add_space(6.0);
         ui.label(RichText::new("Capacity").strong());
         let (note, ok) = capacity_note(d.size);
-        ui.colored_label(if ok { GREEN } else { AMBER }, note);
+        ui.colored_label(if ok { green() } else { amber() }, note);
         ui.label(
             RichText::new(
                 "A fake card can report any size it likes. Only a write test proves the real capacity. The quick fake check \
@@ -371,7 +375,7 @@ impl App {
                 });
             }
             Some(Err(e)) => {
-                ui.colored_label(RED, e);
+                ui.colored_label(red(), e);
             }
             Some(Ok(a)) => {
                 show_layout(ui, &a);
@@ -384,7 +388,7 @@ impl App {
                     .collect();
                 if !beyond.is_empty() {
                     ui.colored_label(
-                        RED,
+                        red(),
                         format!(
                             "Partition {} extends past the end of the card. Typical of a fake card, or of an image written to a smaller card.",
                             beyond.join(", ")
@@ -392,7 +396,7 @@ impl App {
                     );
                 }
                 if a.table.parts.is_empty() {
-                    ui.colored_label(AMBER, "No partition table found. The card may be blank, or its partition table may be damaged.");
+                    ui.colored_label(amber(), "No partition table found. The card may be blank, or its partition table may be damaged.");
                 }
                 ui.label(format!("A backup of this card will copy {} of {}", human(a.used_bytes()), human(a.disk_size)));
             }
@@ -553,7 +557,7 @@ impl App {
                         if x.in_table {
                             ui.label("yes");
                         } else {
-                            ui.label(RichText::new("missing").color(egui::Color32::from_rgb(220, 120, 30)).strong());
+                            ui.label(RichText::new("missing").color(amber()).strong());
                         }
                         ui.end_row();
                     }
@@ -625,31 +629,76 @@ impl App {
 
     fn top(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading("SD Card Utility");
-            ui.add_space(20.0);
-            let busy = self.busy();
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.selectable_value(&mut self.tab, Tab::Backup, RichText::new("  Backup  ").size(16.0));
-                ui.selectable_value(&mut self.tab, Tab::Restore, RichText::new("  Restore  ").size(16.0));
-                ui.selectable_value(&mut self.tab, Tab::Diagnostics, RichText::new("  Diagnostics  ").size(16.0));
-                ui.selectable_value(&mut self.tab, Tab::Recovery, RichText::new("  Recovery  ").size(16.0));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!busy, egui::Button::new("⟳ Refresh cards")).clicked() {
-                    self.refresh();
+        let busy = self.busy();
+        // While a job runs only its own tab (and Settings) can be opened.
+        if !busy {
+            self.job_tab = None;
+        } else if self.job_tab.is_none() && self.tab != Tab::Settings {
+            self.job_tab = Some(self.tab);
+        }
+        const TABS: [(Tab, &str); 5] = [
+            (Tab::Backup, "  Backup  "),
+            (Tab::Restore, "  Restore  "),
+            (Tab::Diagnostics, "  Diagnostics  "),
+            (Tab::Recovery, "  Recovery  "),
+            (Tab::Settings, "  ⚙ Settings  "),
+        ];
+        const REFRESH: &str = "⟳ Refresh cards";
+        // Items: heading, the tabs, refresh. Measure them and start a new row when the
+        // next one does not fit, so large text or a wide font never overlaps or clips.
+        let st = ui.style().clone();
+        let tab_font = egui::FontId::proportional(theme::sz(16.0));
+        let measure = |s: &str, f: egui::FontId| ui.fonts(|fo| fo.layout_no_wrap(s.to_string(), f, egui::Color32::WHITE).size().x);
+        let pad = 2.0 * st.spacing.button_padding.x + st.spacing.item_spacing.x;
+        let mut widths = vec![measure("SD Card Utility", egui::TextStyle::Heading.resolve(&st)) + 20.0 + st.spacing.item_spacing.x];
+        widths.extend(TABS.iter().map(|(_, n)| measure(n, tab_font.clone()) + pad));
+        widths.push(measure(REFRESH, egui::TextStyle::Button.resolve(&st)) + pad + 12.0);
+        let avail = ui.available_width();
+        let mut rows: Vec<Vec<usize>> = vec![vec![]];
+        let mut x = 0.0;
+        for (i, w) in widths.iter().enumerate() {
+            if x + w > avail && !rows.last().unwrap().is_empty() {
+                rows.push(vec![]);
+                x = 0.0;
+            }
+            rows.last_mut().unwrap().push(i);
+            x += w;
+        }
+        for row in rows {
+            ui.horizontal(|ui| {
+                for i in row {
+                    match i {
+                        0 => {
+                            ui.heading("SD Card Utility");
+                            ui.add_space(20.0);
+                        }
+                        6 => {
+                            ui.add_space(12.0);
+                            if ui.add_enabled(!busy, egui::Button::new(REFRESH)).clicked() {
+                                self.refresh();
+                            }
+                        }
+                        _ => {
+                            let (t, name) = TABS[i - 1];
+                            let en = !busy || t == Tab::Settings || self.job_tab == Some(t);
+                            let r = ui.add_enabled_ui(en, |ui| ui.selectable_value(&mut self.tab, t, RichText::new(name).size(theme::sz(16.0)))).inner;
+                            if t == Tab::Settings {
+                                r.on_hover_text("Theme, font and text size");
+                            }
+                        }
+                    }
                 }
             });
-        });
+        }
         if !self.elevated {
-            ui.colored_label(RED, "Administrator / root rights are required to access SD cards.");
+            ui.colored_label(red(), "Administrator / root rights are required to access SD cards.");
             #[cfg(unix)]
             if ui.button("Restart with administrator rights").clicked() {
                 relaunch_elevated();
             }
         }
         if let Some(e) = &self.disk_err {
-            ui.colored_label(RED, e);
+            ui.colored_label(red(), e);
         }
         ui.add_space(4.0);
     }
@@ -689,7 +738,7 @@ impl App {
             }
             None => {}
             Some(Err(e)) => {
-                ui.colored_label(RED, e);
+                ui.colored_label(red(), e);
             }
             Some(Ok(a)) => {
                 if !self.b_name_edited {
@@ -743,9 +792,9 @@ impl App {
         let ready = matches!(an, Some(Ok(_))) && !self.b_name.trim().is_empty() && !busy;
         ui.add_space(8.0);
         if out.exists() {
-            ui.colored_label(AMBER, format!("{} already exists and will be replaced.", out.display()));
+            ui.colored_label(amber(), format!("{} already exists and will be replaced.", out.display()));
         }
-        if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(17.0)).min_size(egui::vec2(180.0, 36.0))).clicked() {
+        if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(theme::sz(17.0))).min_size(egui::vec2(180.0, 36.0))).clicked() {
             let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify, rescue: self.b_rescue, shrink: self.b_shrink };
             self.job_name = "Backup".into();
             self.last = None;
@@ -810,9 +859,9 @@ impl App {
         if let (Some(t), Some(s)) = (&target, self.r_size) {
             fits = s <= t.size;
             if fits {
-                ui.colored_label(GREEN, format!("Fits: image {} on card {}", human(s), human(t.size)));
+                ui.colored_label(green(), format!("Fits: image {} on card {}", human(s), human(t.size)));
             } else {
-                ui.colored_label(RED, format!("Too large: image {} does not fit on card {}", human(s), human(t.size)));
+                ui.colored_label(red(), format!("Too large: image {} does not fit on card {}", human(s), human(t.size)));
             }
         }
         ui.add_enabled_ui(!busy, |ui| {
@@ -820,13 +869,13 @@ impl App {
                 .on_hover_text("After writing, grows the last partition and its ext4 filesystem to use the whole card, then checks it. Raspberry Pi OS can also do this itself on first boot.");
             ui.checkbox(&mut self.r_verify, "Verify card after writing");
             if self.r_meta.as_ref().is_some_and(|m| m.shrunk) && !self.r_expand {
-                ui.colored_label(AMBER, "This image was shrunk: tick Expand to use the whole card.");
+                ui.colored_label(amber(), "This image was shrunk: tick Expand to use the whole card.");
             }
         });
         ui.add_space(8.0);
         let ready = self.r_image.is_some() && target.is_some() && fits && !busy;
         if ui
-            .add_enabled(ready, egui::Button::new(RichText::new("  Restore to card…  ").size(17.0)).min_size(egui::vec2(200.0, 36.0)))
+            .add_enabled(ready, egui::Button::new(RichText::new("  Restore to card…  ").size(theme::sz(17.0))).min_size(egui::vec2(200.0, 36.0)))
             .clicked()
         {
             self.confirm = Some(Confirm { understood: false });
@@ -847,12 +896,12 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.label(RichText::new("Everything on this card will be permanently erased:").strong());
-                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.label(RichText::new(t.label()).monospace().color(amber()));
                 ui.add_space(6.0);
                 ui.checkbox(&mut c.understood, "I understand — erase it and restore the image");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(c.understood, egui::Button::new(RichText::new("Erase and restore").color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40))).clicked() {
+                    if ui.add_enabled(c.understood, egui::Button::new(RichText::new("Erase and restore").color(theme::pal().danger_text)).fill(theme::pal().danger)).clicked() {
                         go = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -891,7 +940,7 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.label(RichText::new(t.label()).monospace().color(amber()));
                 ui.add_space(4.0);
                 ui.label(format!("The card's volumes are dismounted, {what}, and the original data is put back afterwards."));
                 ui.label(
@@ -899,7 +948,7 @@ impl App {
                         "On a genuine card nothing is lost. On a fake card, files may already be damaged, and pulling the \
                          card or losing power during the test can corrupt it. Back it up first if it holds anything you need.",
                     )
-                    .color(AMBER),
+                    .color(amber()),
                 );
                 ui.add_space(6.0);
                 ui.checkbox(&mut c.understood, "I have a backup, or nothing on this card matters");
@@ -956,7 +1005,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.label(RichText::new("Everything on this card will be erased:").strong());
-                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.label(RichText::new(t.label()).monospace().color(amber()));
                 ui.add_space(4.0);
                 ui.label(format!("A new partition table and an empty {} filesystem are written.", kind.name()));
                 if overwrite {
@@ -967,7 +1016,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(c.understood, egui::Button::new(RichText::new("Erase and format").color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40)))
+                        .add_enabled(c.understood, egui::Button::new(RichText::new("Erase and format").color(theme::pal().danger_text)).fill(theme::pal().danger))
                         .clicked()
                     {
                         go = true;
@@ -1006,7 +1055,7 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.label(RichText::new(t.label()).monospace().color(amber()));
                 ui.add_space(4.0);
                 match &preview {
                     Ok(m) => {
@@ -1028,7 +1077,7 @@ impl App {
                         );
                     }
                     Err(e) => {
-                        ui.label(RichText::new(format!("No table can be built: {e}")).color(AMBER));
+                        ui.label(RichText::new(format!("No table can be built: {e}")).color(amber()));
                     }
                 }
                 ui.add_space(6.0);
@@ -1069,12 +1118,12 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.label(RichText::new(t.label()).monospace().color(amber()));
                 ui.add_space(4.0);
                 ui.label("Only filesystem metadata is changed: the boot sector or its backup, the second FAT copy, the clean flag, the free-space count, and a FOUND.000 folder for lost data. File data is not touched.");
                 ui.label(RichText::new(format!("The original sectors are saved to {} first.", self.b_folder.display())).small());
                 ui.label(
-                    RichText::new("Lost data is saved as FOUND.000\\FILEnnnn.CHK files; nothing is deleted. Cross-linked files are only reported. Copy off anything important first.").color(AMBER),
+                    RichText::new("Lost data is saved as FOUND.000\\FILEnnnn.CHK files; nothing is deleted. Cross-linked files are only reported. Copy off anything important first.").color(amber()),
                 );
                 ui.add_space(6.0);
                 ui.checkbox(&mut c.understood, "Repair this card's filesystem");
@@ -1115,7 +1164,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.label(RichText::new("Everything on this card will be permanently erased:").strong());
-                ui.label(RichText::new(t.label()).monospace().color(AMBER));
+                ui.label(RichText::new(t.label()).monospace().color(amber()));
                 ui.add_space(4.0);
                 ui.label(format!(
                     "Every sector is written with a test pattern, then read back and checked. Estimated time: {}. \
@@ -1127,7 +1176,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(c.understood, egui::Button::new(RichText::new("Erase and test").color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40)))
+                        .add_enabled(c.understood, egui::Button::new(RichText::new("Erase and test").color(theme::pal().danger_text)).fill(theme::pal().danger))
                         .clicked()
                     {
                         go = true;
@@ -1185,17 +1234,17 @@ impl App {
         }
         match &self.last {
             Some(Ok(m)) => {
-                ui.colored_label(GREEN, format!("✔ {m}"));
+                ui.colored_label(green(), format!("✔ {m}"));
             }
             Some(Err(e)) => {
-                ui.colored_label(RED, format!("✖ {e}"));
+                ui.colored_label(red(), format!("✖ {e}"));
             }
             None => {}
         }
         egui::CollapsingHeader::new("Log").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(160.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
                 for l in &self.log {
-                    ui.label(RichText::new(l).monospace().size(12.0));
+                    ui.label(RichText::new(l).monospace().size(theme::sz(12.0)));
                 }
             });
         });
@@ -1246,19 +1295,19 @@ fn draw_fake_map(ui: &mut egui::Ui, m: &crate::fakecheck::FakeMap) {
     let painter = ui.painter();
     for (i, &(_, s)) in m.areas.iter().enumerate() {
         let col = match s {
-            Pending => Color32::from_gray(110),
-            Good => GREEN,
-            Aliased => AMBER,
-            Lost | Error => RED,
+            Pending => theme::pal().map_empty,
+            Good => green(),
+            Aliased => amber(),
+            Lost | Error => red(),
         };
         let x = rect.left() + i as f32 * cw;
         painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + cw.max(1.0), rect.bottom())), 0.0, col);
     }
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("0  …  {}", human(m.size))).small().weak());
-        ui.colored_label(GREEN, RichText::new("■ kept data").small());
-        ui.colored_label(AMBER, RichText::new("■ wrapped onto lower area").small());
-        ui.colored_label(RED, RichText::new("■ data lost / error").small());
+        ui.colored_label(green(), RichText::new("■ kept data").small());
+        ui.colored_label(amber(), RichText::new("■ wrapped onto lower area").small());
+        ui.colored_label(red(), RichText::new("■ data lost / error").small());
     });
 }
 
@@ -1278,24 +1327,24 @@ fn draw_cap_map(ui: &mut egui::Ui, m: &crate::capacity::CapMap) {
         let (r, col) = (i / cols, i % cols);
         let rect = egui::Rect::from_min_size(o + egui::vec2(col as f32 * cw, r as f32 * ch), egui::vec2(cw - 1.5, ch - 1.5));
         let color = if c.lost + c.errors > 0 {
-            RED
+            red()
         } else if c.overwritten > 0 {
-            AMBER
+            amber()
         } else if c.checked >= c.bytes && c.bytes > 0 {
-            GREEN
+            green()
         } else if c.written >= c.bytes {
-            Color32::from_gray(110)
+            theme::pal().map_done
         } else {
-            Color32::from_gray(60)
+            theme::pal().map_empty
         };
         painter.rect_filled(rect, 1.5, color);
     }
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(GREEN, "■ verified");
-        ui.colored_label(AMBER, "■ overwritten by a wrapped write");
-        ui.colored_label(RED, "■ data lost / unreadable");
-        ui.colored_label(Color32::from_gray(110), "■ written");
-        ui.colored_label(Color32::from_gray(60), "■ not yet");
+        ui.colored_label(green(), "■ verified");
+        ui.colored_label(amber(), "■ overwritten by a wrapped write");
+        ui.colored_label(red(), "■ data lost / unreadable");
+        ui.colored_label(theme::pal().map_done, "■ written");
+        ui.colored_label(theme::pal().map_empty, "■ not yet");
     });
 }
 
@@ -1318,25 +1367,25 @@ fn draw_scan_map(ui: &mut egui::Ui, m: &job::ScanMap) {
         let (r, col) = (i / cols, i % cols);
         let rect = egui::Rect::from_min_size(o + egui::vec2(col as f32 * cw, r as f32 * ch), egui::vec2(cw - 1.5, ch - 1.5));
         let color = if c.bad_sectors > 0 {
-            RED
+            red()
         } else if c.secs == 0.0 {
-            Color32::from_gray(60)
+            theme::pal().map_empty
         } else if (c.bytes as f64 / c.secs) < median * 0.4 {
-            AMBER
+            amber()
         } else {
-            GREEN
+            green()
         };
         painter.rect_filled(rect, 1.5, color);
     }
     ui.horizontal(|ui| {
-        ui.colored_label(GREEN, "■ OK");
-        ui.colored_label(AMBER, "■ slow (<40% of typical speed)");
-        ui.colored_label(RED, "■ unreadable sectors");
-        ui.colored_label(Color32::from_gray(110), "■ not scanned yet");
+        ui.colored_label(green(), "■ OK");
+        ui.colored_label(amber(), "■ slow (<40% of typical speed)");
+        ui.colored_label(red(), "■ unreadable sectors");
+        ui.colored_label(theme::pal().map_empty, "■ not scanned yet");
     });
     if m.bad_total > 0 {
         let list: Vec<String> = m.bad.iter().take(10).map(|b| format!("sector {}", b / 512)).collect();
-        ui.colored_label(RED, format!("{} unreadable sectors, e.g. {}", m.bad_total, list.join(", ")));
+        ui.colored_label(red(), format!("{} unreadable sectors, e.g. {}", m.bad_total, list.join(", ")));
     }
 }
 
@@ -1354,9 +1403,9 @@ fn group_digits(n: u64) -> String {
 
 fn show_layout(ui: &mut egui::Ui, a: &Analysis) {
     if let Some(n) = &a.os_name {
-        ui.label(RichText::new(format!("Detected: {n}{}", if a.is_rpi { "  (Raspberry Pi)" } else { "" })).color(GREEN));
+        ui.label(RichText::new(format!("Detected: {n}{}", if a.is_rpi { "  (Raspberry Pi)" } else { "" })).color(green()));
     } else if a.is_rpi {
-        ui.label(RichText::new("Detected: Raspberry Pi card").color(GREEN));
+        ui.label(RichText::new("Detected: Raspberry Pi card").color(green()));
     }
     egui::Grid::new("parts").striped(true).num_columns(6).spacing([16.0, 3.0]).show(ui, |ui| {
         for h in ["#", "Type", "Size", "Filesystem", "Label", "Used"] {
@@ -1374,7 +1423,225 @@ fn show_layout(ui: &mut egui::Ui, a: &Analysis) {
         }
     });
     for n in &a.notes {
-        ui.colored_label(AMBER, n);
+        ui.colored_label(amber(), n);
+    }
+}
+
+// ------------------------------------------------------------------ settings
+
+fn font_label(sel: &theme::FontSel, sys: &[theme::SysFont]) -> String {
+    use theme::FontSel::*;
+    match sel {
+        Builtin => "Built-in (default)".into(),
+        BuiltinMono => "Built-in monospace (Hack)".into(),
+        System(n) => match sys.iter().find(|f| &f.name == n) {
+            Some(f) if f.mono => format!("{n} (monospace)"),
+            _ => n.clone(),
+        },
+        File(p) => format!("File: {}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()),
+    }
+}
+
+const CARD_W: f32 = 185.0;
+
+/// A clickable sample of a theme, drawn in that theme's own colours.
+fn theme_card(ui: &mut egui::Ui, t: &theme::Palette, selected: bool) -> egui::Response {
+    let cur = theme::pal();
+    let stroke = if selected { egui::Stroke::new(3.0_f32, cur.border_strong) } else { egui::Stroke::new(1.0_f32, cur.border) };
+    egui::Frame::none()
+        .fill(t.bg)
+        .stroke(stroke)
+        .rounding(6.0)
+        .inner_margin(egui::Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_width(theme::sz(CARD_W));
+            ui.vertical(|ui| {
+                let name = if selected { format!("✔ {}", t.name) } else { t.name.to_string() };
+                ui.label(RichText::new(name).color(t.text).strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Aa").color(t.text).size(theme::sz(20.0)));
+                    for col in [t.ok, t.warn, t.err, t.accent] {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(theme::sz(14.0), theme::sz(14.0)), egui::Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, col);
+                    }
+                });
+            });
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(t.note)
+}
+
+impl App {
+    /// Apply changed settings at once and save them.
+    fn settings_changed(&mut self, ctx: &egui::Context, font: bool) {
+        theme::apply_style(ctx, &self.settings);
+        if font {
+            self.font_err = theme::apply_font(ctx, &self.settings.font, &self.sys_fonts).err();
+        }
+        self.settings_saved = Some(self.settings.save());
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        use theme::FontSel;
+        let ctx = ui.ctx().clone();
+        let h2 = |s: &str| RichText::new(s).strong().size(theme::sz(17.0));
+        ui.heading("Settings");
+        ui.label("Changes apply at once and are saved automatically.");
+        ui.add_space(8.0);
+
+        // ---- theme
+        ui.label(h2("Colour theme"));
+        ui.label(RichText::new("All themes use strong contrast; the two high-contrast ones go further, for low vision.").weak());
+        let mut new_theme = None;
+        // As many cards per row as fit (frames do not wrap by themselves).
+        let gap = ui.spacing().item_spacing.x;
+        let card = theme::sz(CARD_W) + 26.0;
+        let per = (((ui.available_width() + gap) / (card + gap)).floor() as usize).max(1);
+        for row in theme::THEMES.chunks(per) {
+            ui.horizontal(|ui| {
+                for t in row {
+                    if theme_card(ui, t, self.settings.theme == t.id).clicked() {
+                        new_theme = Some(t.id);
+                    }
+                }
+            });
+        }
+        if let Some(id) = new_theme {
+            self.settings.theme = id.into();
+            self.settings_changed(&ctx, false);
+        }
+        let p = theme::pal();
+        ui.label(format!("{}  Text contrast {:.1}:1 (7:1 or more is the highest standard, WCAG AAA).", p.note, theme::contrast(p.text, p.bg)));
+        ui.add_space(12.0);
+
+        // ---- text
+        ui.label(h2("Text"));
+        let mut pick: Option<FontSel> = None;
+        egui::Grid::new("text_settings").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+            ui.label("Font");
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("font")
+                    .width(theme::sz(330.0))
+                    .selected_text(font_label(&self.settings.font, &self.sys_fonts))
+                    .show_ui(ui, |ui| {
+                        let cur = self.settings.font.clone();
+                        if ui.selectable_label(cur == FontSel::Builtin, "Built-in (default)").clicked() {
+                            pick = Some(FontSel::Builtin);
+                        }
+                        if ui
+                            .selectable_label(cur == FontSel::BuiltinMono, "Built-in monospace (Hack) — every letter the same width")
+                            .clicked()
+                        {
+                            pick = Some(FontSel::BuiltinMono);
+                        }
+                        for f in &self.sys_fonts {
+                            let mut l = f.name.to_string();
+                            if f.mono {
+                                l.push_str(" (monospace)");
+                            }
+                            if !f.note.is_empty() {
+                                l.push_str(" — ");
+                                l.push_str(f.note);
+                            }
+                            if ui.selectable_label(cur == FontSel::System(f.name.into()), l).clicked() {
+                                pick = Some(FontSel::System(f.name.into()));
+                            }
+                        }
+                    });
+                if ui.button("Font file…").on_hover_text("Use any .ttf or .otf font file, e.g. OpenDyslexic").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Fonts", &["ttf", "otf", "ttc"]).pick_file() {
+                        pick = Some(FontSel::File(p));
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Text size");
+            ui.horizontal(|ui| {
+                let mut size = self.settings.size;
+                let mut apply = false;
+                if ui.button(RichText::new(" A− ").strong()).on_hover_text("Smaller text").clicked() {
+                    size -= 1.0;
+                    apply = true;
+                }
+                let r = ui.add(egui::Slider::new(&mut size, theme::MIN_SIZE..=theme::MAX_SIZE).step_by(0.5).suffix(" pt"));
+                if ui.button(RichText::new(" A+ ").strong()).on_hover_text("Larger text").clicked() {
+                    size += 1.0;
+                    apply = true;
+                }
+                if ui.button("Default").clicked() {
+                    size = theme::DEFAULT_SIZE;
+                    apply = true;
+                }
+                // While dragging only the number changes; the layout follows on release,
+                // so the slider does not jump away from the pointer.
+                apply |= r.drag_stopped() || (r.changed() && !r.dragged());
+                self.settings.size = size.clamp(theme::MIN_SIZE, theme::MAX_SIZE);
+                if apply {
+                    self.settings_changed(&ctx, false);
+                }
+            });
+            ui.end_row();
+        });
+        if let Some(f) = pick {
+            self.settings.font = f;
+            self.settings_changed(&ctx, true);
+        }
+        if let Some(e) = &self.font_err {
+            ui.colored_label(red(), format!("Font problem: {e}. The built-in font is used instead."));
+        }
+        if !self.sys_fonts.iter().any(|f| f.note.starts_with("designed")) {
+            ui.label(
+                RichText::new(
+                    "Tip: OpenDyslexic (for dyslexia) and Atkinson Hyperlegible (for low vision) are free fonts. \
+                     Install one and it appears in this list, or choose its file with \"Font file…\".",
+                )
+                .weak(),
+            );
+        }
+        ui.add_space(8.0);
+
+        // ---- preview
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(760.0));
+            ui.label(RichText::new("Preview").strong());
+            ui.label("The quick brown fox jumps over the lazy dog. 0123456789");
+            ui.label("Easily confused: b d p q   I l 1 |   O 0   rn m   5 S   8 B");
+            ui.label(RichText::new("Monospace: Disk 3   63.86 GB   start sector 8192").monospace());
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(green(), "■ OK");
+                ui.colored_label(amber(), "■ Warning");
+                ui.colored_label(red(), "■ Error");
+                ui.label(RichText::new("dimmed hint text").weak());
+            });
+            ui.horizontal(|ui| {
+                let _ = ui.button("Button");
+                let mut on = true;
+                ui.checkbox(&mut on, "Checkbox");
+                let _ = ui.add(egui::Button::new(RichText::new("Erase").color(theme::pal().danger_text)).fill(theme::pal().danger));
+            });
+        });
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reset all settings").clicked() {
+                self.settings = theme::Settings::default();
+                self.settings_changed(&ctx, true);
+            }
+            match &self.settings_saved {
+                Some(Ok(p)) => {
+                    ui.label(RichText::new(format!("Saved to {}", p.display())).weak());
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(red(), format!("Could not save settings: {e}"));
+                }
+                None => {
+                    ui.label(RichText::new(format!("Settings file: {}", theme::settings_path().display())).weak());
+                }
+            }
+        });
     }
 }
 
@@ -1388,6 +1655,7 @@ impl eframe::App for App {
                 Tab::Restore => self.restore_tab(ui),
                 Tab::Diagnostics => self.diagnostics_tab(ui),
                 Tab::Recovery => self.recovery_tab(ui),
+                Tab::Settings => self.settings_tab(ui),
             });
         });
         self.confirm_window(ctx);

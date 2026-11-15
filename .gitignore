@@ -7,3 +7,4 @@
 *.log
 /docs/.shots-done
 /scripts/hw_*.ps1
+/screenshots/

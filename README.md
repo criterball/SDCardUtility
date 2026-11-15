@@ -52,6 +52,13 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 - **Find lost partitions**: looks for FAT, exFAT, ext2/3/4 and swap filesystems that the partition table no longer lists. Quick mode checks 1 MB-aligned starts; deep mode reads every sector. The scan itself is read-only. If something is missing, **Rebuild partition table** writes a new MBR listing what was found. It first saves the old sector 0 to a file, so you can undo it, and it doesn't touch filesystem data.
 - **Format (SD specification)**: one FAT32 partition for cards up to 32 GB, exFAT above that. It's laid out like the official SD Card Formatter: 4/16/32/64 MB boundary units, 32 KB (FAT32) or 128 KB (exFAT) clusters, and filesystem areas aligned to the card's erase blocks. It's a quick format by default; **Full erase** overwrites every sector with zeros first. Everything written is read back and checked.
 
+## Settings (look and readability)
+- **Six colour themes**: Dark (default), Light, High contrast dark, High contrast light, Cream (sepia) and Midnight blue. Every theme is checked by a unit test: body text has at least 7:1 contrast with its background (WCAG AAA, the highest level), dimmed text and status colours at least 4.5:1, and borders and map cells at least 3:1. The default dark theme's text contrast is 14.1:1.
+- **Font**: the built-in font, the built-in **monospace** font (Hack, every letter the same width) for all text, any known readable font installed on the computer (e.g. Verdana, Comic Sans MS, Consolas, DejaVu Sans Mono), or any `.ttf`/`.otf` file. Accessibility fonts such as **OpenDyslexic** and **Atkinson Hyperlegible** are listed automatically once installed.
+- **Text size** from 11 to 30 pt (A− / A+ buttons or slider). The tab bar and theme list wrap onto more rows instead of overlapping.
+- A live preview shows easily confused letters (b d p q, I l 1, O 0, rn m) in the chosen font.
+- Settings are saved next to the program (`SDCardUtility.settings.json`, portable) or, if that folder is read-only, in the user's settings folder.
+
 ## Not yet implemented
 - Shrinking or expanding a GPT card, or a logical last partition (MBR primary partitions only).
 - Rebuilding the partition table of a GPT card (MBR cards only for now).
