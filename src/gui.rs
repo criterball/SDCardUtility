@@ -172,7 +172,7 @@ impl App {
             b_skip_free: true,
             b_verify: true,
             b_rescue: false,
-            b_shrink: false,
+            b_shrink: true,
             r_image: None,
             r_meta: None,
             r_size: None,
