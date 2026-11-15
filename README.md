@@ -18,6 +18,8 @@ Windows downloads are on the [Releases](../../releases) page.
 | ![Backup tab](docs/screenshot-backup.png) | ![Restore tab](docs/screenshot-restore.png) |
 | **Diagnostics** | **Recovery** |
 | ![Diagnostics tab](docs/screenshot-diagnostics.png) | ![Recovery tab](docs/screenshot-recovery.png) |
+| **Settings** | |
+| ![Settings tab](docs/screenshot-settings.png) | Six high-contrast themes, monospace or any installed font, text size 11–30 pt. |
 
 Backup analyses the card, detects the OS and shows how much data will really be copied (here 2.18 GB of a 64 GB card). Restore takes `.img.gz`, `.img.xz` or `.img`; an `.img.xz` is unpacked while it is written.
 
@@ -69,7 +71,7 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 - **v0.1 Backup & restore** (done).
 - **v0.2 Diagnostics & testing** (done): card info, read-only surface scan, speed benchmark, quick fake-capacity check, full capacity test (H2testw/F3 style).
 - **v0.3 Recovery** (done): rescue imaging of failing cards (two-pass, resumable, ddrescue map format), lost-partition finder and MBR rebuild, FAT/exFAT check with safe repairs (lost data saved as `.CHK` files), photo/video recovery (JPEG, PNG, MP4/MOV), SD-spec formatting, `.img.xz` restore, exFAT free-space skipping in backups.
-- **v0.4 Resize:** ext4 shrink for smaller cards, expand on restore.
+- **v0.4 Resize & readability** (done): PiShrink-style ext4 shrink in backups (images fit smaller cards), expand on restore, in-memory ext4 journal replay, and a Settings tab (themes, fonts, text size).
 
 ## Build
 Install [Rust](https://rustup.rs), then:
