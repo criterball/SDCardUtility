@@ -276,7 +276,9 @@ impl Default for Settings {
 /// Portable first: next to the program when that folder is writable, else the
 /// user's settings folder.
 pub fn settings_path() -> PathBuf {
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+    // Never write inside a macOS .app bundle (it would break the code signature).
+    let in_bundle = std::env::current_exe().map(|e| e.to_string_lossy().contains(".app/Contents/MacOS/")).unwrap_or(false);
+    if let Some(dir) = std::env::current_exe().ok().filter(|_| !in_bundle).and_then(|e| e.parent().map(Path::to_path_buf)) {
         let p = dir.join("SDCardUtility.settings.json");
         if p.exists() || dir_writable(&dir) {
             return p;

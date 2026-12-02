@@ -10,7 +10,7 @@ Back up and restore SD / microSD cards. The app understands Raspberry Pi cards. 
 
 **Completely open source** under the [MIT License](LICENSE). Use it, study it, fork it, improve it. Issues and pull requests are welcome.
 
-Windows downloads are on the [Releases](../../releases) page.
+Downloads are on the [Releases](../../releases) page: a portable `.exe` for Windows and a universal `.dmg` for macOS (Apple Silicon and Intel, macOS 11 or newer).
 
 ## Screenshots
 | Backup | Restore |
@@ -72,6 +72,7 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 - **v0.2 Diagnostics & testing** (done): card info, read-only surface scan, speed benchmark, quick fake-capacity check, full capacity test (H2testw/F3 style).
 - **v0.3 Recovery** (done): rescue imaging of failing cards (two-pass, resumable, ddrescue map format), lost-partition finder and MBR rebuild, FAT/exFAT check with safe repairs (lost data saved as `.CHK` files), photo/video recovery (JPEG, PNG, MP4/MOV), SD-spec formatting, `.img.xz` restore, exFAT free-space skipping in backups.
 - **v0.4 Resize & readability** (done): PiShrink-style ext4 shrink in backups (images fit smaller cards), expand on restore, in-memory ext4 journal replay, and a Settings tab (themes, fonts, text size).
+- **v0.4.1 macOS app**: universal `.dmg` (Apple Silicon + Intel), card access through the standard macOS password prompt (`authopen`), settings kept outside the app. Same features as Windows; not yet tested with a real card on a Mac.
 
 ## Build
 Install [Rust](https://rustup.rs), then:
@@ -81,11 +82,18 @@ cargo test --release --features dev-unelevated
 ```
 `env.ps1` sets up the author's portable Windows toolchain (Rust GNU target, self-contained linker); it isn't needed with a normal Rust install.
 
-## Linux / macOS
-The same source builds natively (`cargo build --release`) on Linux (needs `libgtk-3-dev` for file dialogs) and on macOS.
-`ci/github-build.yml` is a GitHub Actions workflow that builds all three. Copy it to `.github/workflows/` to enable it.
-- Linux: run with root rights. The app offers a "Restart with administrator rights" button (pkexec). Devices are `/dev/sdX` and `/dev/mmcblkN`.
-- macOS: the same button uses the standard admin prompt. Devices are `/dev/rdiskN`; volumes are unmounted with `diskutil`.
+## macOS
+- **Install:** open `SDCardUtility-v…-macos-universal.dmg` and drag **SD Card Utility** onto **Applications**. The app is ad-hoc signed, not notarized by Apple: the first time, right-click it and choose **Open** (on macOS 15 and later: System Settings › Privacy & Security › **Open Anyway**).
+- **Card access:** the app runs as you, not as root. When it first reads a card, macOS shows its standard administrator password prompt (Apple's `authopen`, the same mechanism Raspberry Pi Imager uses). Read access is remembered while the app is open; anything that writes to a card (restore, format, repair, tests) asks again.
+- Only external physical disks are listed (`diskutil list external physical`); the startup disk never appears. Devices are `/dev/rdiskN`; volumes are unmounted with `diskutil` before writing, and macOS mounts the new volumes when the card is re-inserted.
+- Settings are kept in `~/Library/Application Support/SDCardUtility/` (never inside the app).
+- Card ID registers (CID/CSD) aren't available through macOS card readers.
+- Build: `./macos/build-mac.sh` (tests, universal build, icon, ad-hoc signature, `.dmg` in `dist/macos/`). The icon comes from the same drawing as the Windows one (`macos/make_icns.py`).
+
+## Linux
+The same source builds natively (`cargo build --release`; needs `libgtk-3-dev` for file dialogs).
+`ci/github-build.yml` is a GitHub Actions workflow that builds Windows, Linux and macOS. Copy it to `.github/workflows/` to enable it.
+- Run with root rights. The app offers a "Restart with administrator rights" button (pkexec). Devices are `/dev/sdX` and `/dev/mmcblkN`.
 
 ## Developer command line (hidden)
 ```

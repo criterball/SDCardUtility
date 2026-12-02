@@ -16,6 +16,7 @@ The original C++/MinGW plan was replaced by **Rust** so one code base runs on Wi
 - Windows: manifest embedded by `build.rs` sets `requireAdministrator`. `--features dev-unelevated` skips it for tests.
 - Portable toolchain: `. .\env.ps1` (Rust under `%TOOLS_ROOT%\tools`). Tests: `cargo test --release --features dev-unelevated`.
 - CI: `ci/github-build.yml` builds and tests Windows (MSVC), Linux and macOS (arm64).
+- macOS release: `./macos/build-mac.sh` → universal `.dmg` (ad-hoc signed). Raw access via `/usr/libexec/authopen` (fd passed over a socket), read handle cached per card for the session. Hardware test on a Mac still to do.
 - Resize (v0.4) will use our own ext4 code, working only on the backup image or the restored target, never on the source card.
 
 ## Architecture
