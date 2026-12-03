@@ -12,7 +12,8 @@ NAME="SD Card Utility"
 
 # Keep local folder names (user name, home path) out of the binary.
 CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$CARGO_DIR=/cargo --remap-path-prefix=$ROOT=/src --remap-path-prefix=$HOME=/home"
+# rustc uses the LAST matching prefix, so the most specific comes last.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$CARGO_DIR=/cargo --remap-path-prefix=$ROOT=/src"
 
 cargo test --release --features dev-unelevated --quiet
 for t in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -62,8 +63,8 @@ rm -rf "$STAGE"
 hdiutil verify -quiet "$DMG"
 
 lipo -info "$APP/Contents/MacOS/SDCardUtility"
-if strings -a "$APP/Contents/MacOS/SDCardUtility" | grep -q "/Users/"; then
-  echo "ERROR: a local /Users/ path is embedded in the binary" >&2; exit 1
+if strings -a "$APP/Contents/MacOS/SDCardUtility" | grep -qE "/Users/|/home/"; then
+  echo "ERROR: a local home-folder path is embedded in the binary" >&2; exit 1
 fi
 shasum -a 256 "$DMG"
 ls -la "$DMG"
