@@ -2,6 +2,7 @@
 name = "sdcard_utility"
 version = "0.4.1"
 edition = "2021"
+license = "GPL-3.0-or-later"
 description = "Back up and restore SD card images (Raspberry Pi aware)"
 
 [[bin]]

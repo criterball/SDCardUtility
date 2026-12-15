@@ -46,7 +46,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSDocumentsFolderUsageDescription</key><string>Backups are saved to your Documents folder by default.</string>
   <key>NSDesktopFolderUsageDescription</key><string>Backups and images can be saved to or opened from the Desktop.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>Images such as Raspberry Pi OS downloads can be restored from Downloads.</string>
-  <key>NSHumanReadableCopyright</key><string>MIT License. Use at your own risk.</string>
+  <key>NSHumanReadableCopyright</key><string>GNU GPL v3 or later. Use at your own risk.</string>
 </dict></plist>
 PLIST
 codesign --force --deep --sign - "$APP"

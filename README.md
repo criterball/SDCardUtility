@@ -8,7 +8,7 @@ Back up and restore SD / microSD cards. The app understands Raspberry Pi cards. 
 > It has been tested, but it comes with **no warranty of any kind** (see [LICENSE](LICENSE)).
 > Keep your own backups, and double-check the selected card before every restore.
 
-**Completely open source** under the [MIT License](LICENSE). Use it, study it, fork it, improve it. Issues and pull requests are welcome.
+**Completely open source** under the [GNU GPL v3 or later](LICENSE) (versions up to 0.4.1 were released under the MIT License). Use it, study it, fork it, improve it. Issues and pull requests are welcome.
 
 Downloads are on the [Releases](../../releases) page: a portable `.exe` for Windows and a universal `.dmg` for macOS (Apple Silicon and Intel, macOS 11 or newer).
 

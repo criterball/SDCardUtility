@@ -1,6 +1,6 @@
 # Third-party notices
 
-SD Card Utility is MIT-licensed. Parts of its design follow these projects.
+SD Card Utility is licensed GPL-3.0-or-later (up to version 0.4.1: MIT). Parts of its design follow these projects.
 No source code was copied, but their licences are reproduced here for credit and clarity.
 
 ## lwext4 (journal replay structure)
