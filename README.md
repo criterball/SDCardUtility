@@ -2,26 +2,30 @@
 
 Back up and restore SD / microSD cards. The app understands Raspberry Pi cards. One Rust code base (egui GUI) gives the same look and behaviour on Windows, Linux and macOS.
 
-> ### ⚠️ Use at your own risk
-> This is a **home-made** hobby project, written with the AI assistant **[Claude](https://claude.ai) (Anthropic)** as a contributor.
-> The tool reads and **writes raw disks**. A wrong choice of target can erase data permanently.
-> It has been tested, but it comes with **no warranty of any kind** (see [LICENSE](LICENSE)).
-> Keep your own backups, and double-check the selected card before every restore.
+> ### ⚠️ WARNING: this program can wipe your data
+> It writes straight to raw disks. Restore, Format, the full capacity test and the repair functions can **destroy everything on the drive you pick**. If you are not careful, that can be the wrong card, a USB drive with your only backup, or a disk your system needs. **There is no undo for an erased card.**
+>
+> - **Check the name, size and drive letter of the selected card, every time**, before you confirm.
+> - Unplug other USB drives and cards first.
+> - Keep a separate backup of anything you can't lose.
+> - Don't pull the card or switch off the computer while it is writing.
+>
+> This is a **home-made** hobby project, written with the AI assistant **[Claude](https://claude.ai) (Anthropic)** as a contributor. It has been tested, but it comes with **no warranty of any kind** (see [LICENSE](LICENSE)). **You use it at your own risk: your system and your data are your own responsibility.**
 
-**Completely open source** under the [GNU GPL v3 or later](LICENSE) (versions up to 0.4.1 were released under the MIT License). Use it, study it, fork it, improve it. Issues and pull requests are welcome.
+**Completely open source** under the [GNU GPL v3 or later](LICENSE) (versions up to 0.4.1 were released under the MIT License). Use it, study it, fork it, improve it. This repository does not take issues or pull requests.
 
-Downloads are on the [Releases](../../releases) page: a portable `.exe` for Windows and a universal `.dmg` for macOS (Apple Silicon and Intel, macOS 11 or newer).
+Downloads are on the [Releases](../../releases) page: a portable `.exe` for Windows, a `.deb` and an AppImage for Linux, and a universal `.dmg` for macOS (Apple Silicon and Intel, macOS 11 or newer).
 
 ## Screenshots
-| Backup | Restore |
-| --- | --- |
-| ![Backup tab](docs/screenshot-backup.png) | ![Restore tab](docs/screenshot-restore.png) |
-| **Diagnostics** | **Recovery** |
-| ![Diagnostics tab](docs/screenshot-diagnostics.png) | ![Recovery tab](docs/screenshot-recovery.png) |
-| **Settings** | |
-| ![Settings tab](docs/screenshot-settings.png) | Six high-contrast themes, monospace or any installed font, text size 11–30 pt. |
+Shown with sample data.
 
-Backup analyses the card, detects the OS and shows how much data will really be copied (here 2.18 GB of a 64 GB card). Restore takes `.img.gz`, `.img.xz` or `.img`; an `.img.xz` is unpacked while it is written.
+| Backup (Dark) | Restore (Light) |
+| --- | --- |
+| ![Backup running, dark theme](docs/screenshot-backup.png) | ![Restore running, light theme](docs/screenshot-restore.png) |
+| **Settings (Purple)** | |
+| ![Settings tab](docs/screenshot-settings.png) | Nine high-contrast themes, monospace or any installed font, text size 11–30 pt. |
+
+Backup analyses the card, detects the OS and shows how much data will really be copied. Restore takes `.img.gz`, `.img.xz` or `.img`; an `.img.xz` is unpacked while it is written.
 
 ## Features
 - Lists only removable SD/USB card readers. System and internal disks are never shown.
@@ -55,8 +59,9 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 - **Format (SD specification)**: one FAT32 partition for cards up to 32 GB, exFAT above that. It's laid out like the official SD Card Formatter: 4/16/32/64 MB boundary units, 32 KB (FAT32) or 128 KB (exFAT) clusters, and filesystem areas aligned to the card's erase blocks. It's a quick format by default; **Full erase** overwrites every sector with zeros first. Everything written is read back and checked.
 
 ## Settings (look and readability)
-- **Six colour themes**: Dark (default), Light, High contrast dark, High contrast light, Cream (sepia) and Midnight blue. Every theme is checked by a unit test: body text has at least 7:1 contrast with its background (WCAG AAA, the highest level), dimmed text and status colours at least 4.5:1, and borders and map cells at least 3:1. The default dark theme's text contrast is 14.1:1.
+- **Nine colour themes**: six dark (Dark, the default; High contrast dark; Midnight blue; Navy and gold; Purple; Matrix) and three light (Light; High contrast light; Cream). Every theme is checked by a unit test: body text has at least 7:1 contrast with its background (WCAG AAA, the highest level), dimmed text and status colours at least 4.5:1, and borders and map cells at least 3:1. The default dark theme's text contrast is 14.1:1.
 - **Font**: the built-in font, the built-in **monospace** font (Hack, every letter the same width) for all text, any known readable font installed on the computer (e.g. Verdana, Comic Sans MS, Consolas, DejaVu Sans Mono), or any `.ttf`/`.otf` file. Accessibility fonts such as **OpenDyslexic** and **Atkinson Hyperlegible** are listed automatically once installed.
+- **Pictures**: the card and its partitions are drawn to scale, and a running job shows what goes where, with speed, time left and a speed curve. They use the colours of the theme. The movement can be switched off.
 - **Text size** from 11 to 30 pt (A− / A+ buttons or slider). The tab bar and theme list wrap onto more rows instead of overlapping.
 - A live preview shows easily confused letters (b d p q, I l 1, O 0, rn m) in the chosen font.
 - Settings are saved next to the program (`SDCardUtility.settings.json`, portable) or, if that folder is read-only, in the user's settings folder.
@@ -73,6 +78,7 @@ Backup analyses the card, detects the OS and shows how much data will really be 
 - **v0.3 Recovery** (done): rescue imaging of failing cards (two-pass, resumable, ddrescue map format), lost-partition finder and MBR rebuild, FAT/exFAT check with safe repairs (lost data saved as `.CHK` files), photo/video recovery (JPEG, PNG, MP4/MOV), SD-spec formatting, `.img.xz` restore, exFAT free-space skipping in backups.
 - **v0.4 Resize & readability** (done): PiShrink-style ext4 shrink in backups (images fit smaller cards), expand on restore, in-memory ext4 journal replay, and a Settings tab (themes, fonts, text size).
 - **v0.4.1 macOS app**: universal `.dmg` (Apple Silicon + Intel), card access through the standard macOS password prompt (`authopen`), settings kept outside the app. Same features as Windows; not yet tested with a real card on a Mac.
+- **v0.5.0 Pictures and Linux packages**: drawn card layout and job progress, three more themes (Navy and gold, Purple, Matrix), `.deb` and AppImage for Linux.
 
 ## Build
 Install [Rust](https://rustup.rs), then:
@@ -91,9 +97,10 @@ cargo test --release --features dev-unelevated
 - Build: `./macos/build-mac.sh` (tests, universal build, icon, ad-hoc signature, `.dmg` in `dist/macos/`). The icon comes from the same drawing as the Windows one (`macos/make_icns.py`).
 
 ## Linux
-The same source builds natively (`cargo build --release`; needs `libgtk-3-dev` for file dialogs).
-`ci/github-build.yml` is a GitHub Actions workflow that builds Windows, Linux and macOS. Copy it to `.github/workflows/` to enable it.
+- **Install:** the `.deb` package, or the AppImage (make it executable, then start it). Needs glibc 2.39 or newer: Linux Mint 22, Ubuntu 24.04, Debian 13 and later.
 - Run with root rights. The app offers a "Restart with administrator rights" button (pkexec). Devices are `/dev/sdX` and `/dev/mmcblkN`.
+- Build: `cargo build --release`, or `linux/make_linux.sh OUT_DIR` for both packages.
+- `ci/github-build.yml` is a GitHub Actions workflow that builds Windows, Linux and macOS. Copy it to `.github/workflows/` to enable it.
 
 ## Developer command line (hidden)
 ```

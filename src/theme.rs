@@ -49,7 +49,7 @@ const fn c(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-pub static THEMES: [Palette; 6] = [
+pub static THEMES: [Palette; 9] = [
     Palette {
         id: "dark",
         name: "Dark",
@@ -212,6 +212,87 @@ pub static THEMES: [Palette; 6] = [
         danger: c(0xB3261E),
         danger_text: c(0xFFFFFF),
     },
+    Palette {
+        id: "navy",
+        name: "Navy and gold",
+        note: "White text on very dark blue, gold highlights.",
+        dark: true,
+        bg: c(0x0A1220),
+        window: c(0x14223A),
+        field: c(0x060C18),
+        faint: c(0x14223A),
+        text: c(0xF6F9FF),
+        button: c(0x1E3050),
+        button_hover: c(0x283E64),
+        button_active: c(0x324C78),
+        border: c(0x7C96C0),
+        border_strong: c(0xFFC460),
+        border_w: 1.0,
+        accent: c(0xFFC460),
+        accent_text: c(0x12141A),
+        link: c(0x88C2FF),
+        ok: c(0x80E09C),
+        warn: c(0xFFD97A),
+        err: c(0xFF8C8C),
+        map_empty: c(0x5F759E),
+        map_done: c(0xB6C2D6),
+        danger: c(0xB3261E),
+        danger_text: c(0xFFFFFF),
+    },
+    Palette {
+        id: "purple",
+        name: "Purple",
+        note: "Soft white text on dark purple.",
+        dark: true,
+        bg: c(0x1C1428),
+        window: c(0x2C203E),
+        field: c(0x120C1C),
+        faint: c(0x2C203E),
+        text: c(0xFAF7FF),
+        button: c(0x3A2A54),
+        button_hover: c(0x4A3669),
+        button_active: c(0x593F80),
+        border: c(0x9A80C0),
+        border_strong: c(0xD8B8FF),
+        border_w: 1.0,
+        accent: c(0x6A35A8),
+        accent_text: c(0xFFFFFF),
+        link: c(0xCDB0FF),
+        ok: c(0x84E0A8),
+        warn: c(0xFFD97A),
+        err: c(0xFF8C96),
+        map_empty: c(0x7E6AA0),
+        map_done: c(0xC8B8E0),
+        danger: c(0xB3261E),
+        danger_text: c(0xFFFFFF),
+    },
+    Palette {
+        id: "matrix",
+        name: "Matrix",
+        note: "Bright green on black, like an old terminal, but readable.",
+        dark: true,
+        bg: c(0x0A100C),
+        window: c(0x121E16),
+        field: c(0x050A06),
+        faint: c(0x121E16),
+        text: c(0xDCFFE4),
+        button: c(0x1A3322),
+        button_hover: c(0x234630),
+        button_active: c(0x2A5238),
+        border: c(0x5CB07A),
+        border_strong: c(0x9CFFB4),
+        border_w: 1.0,
+        accent: c(0x1C5A30),
+        accent_text: c(0xFFFFFF),
+        link: c(0x8CDCFF),
+        ok: c(0x8CFFA0),
+        warn: c(0xF0E68C),
+        err: c(0xFF8C78),
+        map_empty: c(0x4E7C5C),
+        map_done: c(0x9CD0AE),
+        danger: c(0xB3261E),
+        danger_text: c(0xFFFFFF),
+    },
 ];
 
 pub fn theme(id: &str) -> &'static Palette {
@@ -265,11 +346,13 @@ pub struct Settings {
     pub theme: String,
     pub font: FontSel,
     pub size: f32,
+    /// Moving pictures while a job runs.
+    pub motion: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: THEMES[0].id.into(), font: FontSel::Builtin, size: DEFAULT_SIZE }
+        Settings { theme: THEMES[0].id.into(), font: FontSel::Builtin, size: DEFAULT_SIZE, motion: true }
     }
 }
 
@@ -602,12 +685,13 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { theme: "sepia".into(), font: FontSel::File("C:\\x\\f.ttf".into()), size: 18.0 };
+        let s = Settings { theme: "sepia".into(), font: FontSel::File("C:\\x\\f.ttf".into()), size: 18.0, motion: false };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&j).unwrap(), s);
         // unknown / missing fields fall back to defaults
         let d: Settings = serde_json::from_str(r#"{"size": 20}"#).unwrap();
         assert_eq!(d.theme, "dark");
         assert_eq!(d.font, FontSel::Builtin);
+        assert!(d.motion);
     }
 }

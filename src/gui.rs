@@ -6,6 +6,7 @@ use crate::image::{self, ImageMeta};
 use crate::job::{self, Progress};
 use crate::util::{human, human_duration};
 use crate::theme::{self, amber, green, red};
+use crate::visuals;
 use eframe::egui::{self, RichText};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -119,6 +120,10 @@ pub struct App {
     settings_saved: Option<Result<PathBuf, String>>,
     /// Tab of the running job (stays reachable while other tabs are locked).
     job_tab: Option<Tab>,
+    /// Speed of the running job, for the curve.
+    speed: visuals::Speed,
+    /// Sample data on screen; no real card is looked at.
+    demo: bool,
 }
 
 
@@ -135,6 +140,9 @@ pub struct Start {
     pub tab: Option<String>,
     pub image: Option<PathBuf>,
     pub folder: Option<PathBuf>,
+    /// Test builds only: sample data (`idle`, or the name of a job).
+    #[cfg(feature = "dev-unelevated")]
+    pub demo: Option<String>,
 }
 
 impl Start {
@@ -143,6 +151,8 @@ impl Start {
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
+                #[cfg(feature = "dev-unelevated")]
+                "--demo" => s.demo = it.next().cloned(),
                 "--tab" => s.tab = it.next().cloned(),
                 "--image" => s.image = it.next().map(PathBuf::from),
                 "--folder" => s.folder = it.next().map(PathBuf::from),
@@ -213,6 +223,8 @@ impl App {
             font_err,
             settings_saved: None,
             job_tab: None,
+            speed: Default::default(),
+            demo: false,
         };
         app.refresh();
         match start.tab.as_deref() {
@@ -225,6 +237,10 @@ impl App {
             Some("settings") => app.tab = Tab::Settings,
             _ => {}
         }
+        #[cfg(feature = "dev-unelevated")]
+        if let Some(d) = &start.demo {
+            app.sample_data(d);
+        }
         if let Some(f) = start.folder {
             app.b_folder = f;
         }
@@ -235,6 +251,9 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        if self.demo {
+            return;
+        }
         match disk::list_disks() {
             Ok(d) => {
                 self.disks = d;
@@ -279,7 +298,7 @@ impl App {
 
     fn diagnostics_tab(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
-        ui.label(RichText::new("Card").strong());
+        visuals::section(ui, "💾", "Card");
         ui.add_enabled_ui(!busy, |ui| {
             Self::disk_combo(ui, "dsel", &self.disks, &mut self.d_sel);
         });
@@ -322,7 +341,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new("Capacity").strong());
+        visuals::section(ui, "📏", "Capacity");
         let (note, ok) = capacity_note(d.size);
         ui.colored_label(if ok { green() } else { amber() }, note);
         ui.label(
@@ -365,7 +384,7 @@ impl App {
         }
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Partitions and filesystems").strong());
+        visuals::section(ui, "📊", "Partitions and filesystems");
         let an = self.d_analysis.lock().unwrap().clone();
         match an {
             None => {
@@ -403,7 +422,7 @@ impl App {
         }
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Surface scan (read-only)").strong());
+        visuals::section(ui, "🔍", "Surface scan (read-only)");
         ui.label(RichText::new("Reads every sector to find unreadable or slow areas. Nothing is written to the card.").small().weak());
         if ui.add_enabled(!busy, egui::Button::new("Start surface scan")).clicked() {
             let map = Arc::new(Mutex::new(job::ScanMap::default()));
@@ -419,7 +438,7 @@ impl App {
         }
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Speed benchmark").strong());
+        visuals::section(ui, "⏱", "Speed benchmark");
         ui.label(
             RichText::new(
                 "Measures sequential and random 4K read/write speed and rates the card against the SD speed classes \
@@ -445,7 +464,7 @@ impl App {
 
     fn recovery_tab(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
-        ui.label(RichText::new("Card").strong());
+        visuals::section(ui, "💾", "Card");
         ui.add_enabled_ui(!busy, |ui| {
             Self::disk_combo(ui, "rsel_rec", &self.disks, &mut self.d_sel);
         });
@@ -458,7 +477,7 @@ impl App {
         let protected = self.d_details.as_ref().is_some_and(|x| x.read_only == Some(true));
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Rescue image (failing card)").strong());
+        visuals::section(ui, "➕", "Rescue image (failing card)");
         ui.label(
             RichText::new(
                 "For a card that gives read errors. The card is only read. Pass 1 copies everything that reads easily and skips bad areas; pass 2 goes back for them sector by sector. The result is a raw .img the full size of the card, plus a .map file (GNU ddrescue format). If it stops, run it again with the same file name to continue.",
@@ -477,7 +496,7 @@ impl App {
         }
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Check FAT / exFAT filesystem").strong());
+        visuals::section(ui, "🔧", "Check FAT / exFAT filesystem");
         ui.label(
             RichText::new(
                 "Checks FAT12/16/32 and exFAT partitions: boot sector and its backup, both FAT copies (exFAT: the allocation bitmap), the directory tree (broken chains, loops, cross-linked files, wrong sizes), lost clusters and the free-space count. The check only reads. Repair fixes the safe metadata problems (boot sector, FAT copies, clean flag, free count), saves lost data as FOUND.000\\FILEnnnn.CHK files like chkdsk, and saves the original sectors to an undo file first.",
@@ -499,7 +518,7 @@ impl App {
         });
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Recover photos and videos (read-only)").strong());
+        visuals::section(ui, "📷", "Recover photos and videos (read-only)");
         ui.label(
             RichText::new(
                 "Finds JPEG, PNG, MP4 and MOV files by their content, even after the card was formatted or its filesystem is damaged. Works for files stored in one piece, which is normal for cameras and phones. The card is only read; files are saved to a folder you choose.",
@@ -518,7 +537,7 @@ impl App {
         }
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Find lost partitions (read-only)").strong());
+        visuals::section(ui, "🔎", "Find lost partitions (read-only)");
         ui.label(
             RichText::new(
                 "Looks for FAT, exFAT, ext2/3/4 and swap filesystems that the partition table no longer lists, e.g. after an accidental repartition or a damaged table. Quick checks 1 MB-aligned starts; deep reads the whole card. Nothing is written.",
@@ -573,7 +592,7 @@ impl App {
         }
         ui.add_space(6.0);
         ui.separator();
-        ui.label(RichText::new("Format (SD specification)").strong());
+        visuals::section(ui, "🗑", "Format (SD specification)");
         {
             use crate::sdformat::FsKind;
             let spec = FsKind::for_size(d.size);
@@ -720,7 +739,7 @@ impl App {
 
     fn backup_tab(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
-        ui.label(RichText::new("Source card").strong());
+        visuals::section(ui, "💾", "Source card");
         ui.add_enabled_ui(!busy, |ui| {
             if Self::disk_combo(ui, "bsrc", &self.disks, &mut self.b_sel) {
                 self.b_name_edited = false;
@@ -794,7 +813,7 @@ impl App {
         if out.exists() {
             ui.colored_label(amber(), format!("{} already exists and will be replaced.", out.display()));
         }
-        if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(theme::sz(17.0))).min_size(egui::vec2(180.0, 36.0))).clicked() {
+        if ui.add_enabled(ready, egui::Button::new(RichText::new("  Start backup  ").size(theme::sz(17.0)).color(theme::pal().accent_text)).fill(theme::pal().accent).min_size(egui::vec2(180.0, 36.0))).clicked() {
             let opts = job::BackupOpts { disk: self.disk(&self.b_sel).unwrap(), out, skip_free: self.b_skip_free, verify: self.b_verify, rescue: self.b_rescue, shrink: self.b_shrink };
             self.job_name = "Backup".into();
             self.last = None;
@@ -804,7 +823,7 @@ impl App {
 
     fn restore_tab(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
-        ui.label(RichText::new("Image file").strong());
+        visuals::section(ui, "📄", "Image file");
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal(|ui| {
                 let t = self.r_image.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "No image selected".into());
@@ -850,7 +869,7 @@ impl App {
             };
         }
         ui.separator();
-        ui.label(RichText::new("Target card").strong());
+        visuals::section(ui, "💾", "Target card");
         ui.add_enabled_ui(!busy, |ui| {
             Self::disk_combo(ui, "rdst", &self.disks, &mut self.r_sel);
         });
@@ -858,11 +877,7 @@ impl App {
         let mut fits = true;
         if let (Some(t), Some(s)) = (&target, self.r_size) {
             fits = s <= t.size;
-            if fits {
-                ui.colored_label(green(), format!("Fits: image {} on card {}", human(s), human(t.size)));
-            } else {
-                ui.colored_label(red(), format!("Too large: image {} does not fit on card {}", human(s), human(t.size)));
-            }
+            visuals::fit_bar(ui, s, t.size);
         }
         ui.add_enabled_ui(!busy, |ui| {
             ui.checkbox(&mut self.r_expand, "Expand last partition to fill the card (ext4, e.g. Raspberry Pi OS)")
@@ -875,7 +890,7 @@ impl App {
         ui.add_space(8.0);
         let ready = self.r_image.is_some() && target.is_some() && fits && !busy;
         if ui
-            .add_enabled(ready, egui::Button::new(RichText::new("  Restore to card…  ").size(theme::sz(17.0))).min_size(egui::vec2(200.0, 36.0)))
+            .add_enabled(ready, egui::Button::new(RichText::new("  Restore to card…  ").size(theme::sz(17.0)).color(theme::pal().accent_text)).fill(theme::pal().accent).min_size(egui::vec2(200.0, 36.0)))
             .clicked()
         {
             self.confirm = Some(Confirm { understood: false });
@@ -1199,6 +1214,25 @@ impl App {
         }
     }
 
+    /// The picture of the running job, above its tab.
+    fn job_scene(&self, ui: &mut egui::Ui) {
+        let Some(j) = &self.job else { return };
+        let phase = j.phase.lock().unwrap().clone();
+        let done = j.done.load(Relaxed);
+        let secs = j.phase_start.lock().unwrap().elapsed().as_secs_f64();
+        let run = visuals::Running {
+            job: &self.job_name,
+            phase: &phase,
+            done,
+            total: j.total.load(Relaxed),
+            speed: done as f64 / secs.max(0.1),
+            time: (ui.input(|i| i.time) % 3600.0) as f32,
+            motion: self.settings.motion,
+        };
+        visuals::scene(ui, &run, &self.speed);
+        ui.add_space(8.0);
+    }
+
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         if let Some(j) = self.job.clone() {
@@ -1206,6 +1240,7 @@ impl App {
             if let Some(r) = j.result.lock().unwrap().clone() {
                 self.last = Some(r);
                 self.job = None;
+                self.speed.clear();
                 self.refresh();
             } else {
                 let ph = j.phase.lock().unwrap().clone();
@@ -1213,19 +1248,21 @@ impl App {
                 let tot = j.total.load(Relaxed);
                 let el = j.phase_start.lock().unwrap().elapsed().as_secs_f64();
                 let speed = done as f64 / el.max(0.1);
-                ui.horizontal(|ui| {
+                self.speed.note(ui.input(|i| i.time), done);
+                let f = if tot > 0 { (done as f32 / tot as f32).min(1.0) } else { 0.0 };
+                // The numbers stand above the bar: inside it, large letters were cut off.
+                ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(format!("{}: {ph}", self.job_name)).strong());
+                    ui.label(RichText::new(visuals::title(&self.job_name, &ph)).strong());
+                    // The picture on the job's own tab already shows them.
+                    if tot > 0 && self.job_tab != Some(self.tab) {
+                        let eta = if speed > 0.0 { (tot - done.min(tot)) as f64 / speed } else { f64::NAN };
+                        ui.label(format!("{:.1}%  ·  {} / {}  ·  {}/s  ·  {} left", f * 100.0, human(done), human(tot), human(speed as u64), human_duration(eta)));
+                    }
                 });
                 ui.horizontal(|ui| {
-                    if tot > 0 {
-                        let f = done as f32 / tot as f32;
-                        let eta = if speed > 0.0 { (tot - done.min(tot)) as f64 / speed } else { f64::NAN };
-                        let txt = format!("{:.1}%  ·  {} / {}  ·  {}/s  ·  {} left", f * 100.0, human(done), human(tot), human(speed as u64), human_duration(eta));
-                        ui.add(egui::ProgressBar::new(f).text(txt).desired_width(ui.available_width() - 90.0));
-                    } else {
-                        ui.add(egui::ProgressBar::new(0.0).animate(true).desired_width(ui.available_width() - 90.0));
-                    }
+                    let w = (ui.available_width() - theme::sz(90.0)).max(60.0);
+                    ui.add(egui::ProgressBar::new(f).animate(tot == 0).desired_width(w));
                     if ui.button("Cancel").clicked() {
                         j.cancel.store(true, Relaxed);
                     }
@@ -1262,18 +1299,24 @@ fn show_bench(ui: &mut egui::Ui, r: &crate::bench::BenchResult) {
     use crate::bench::{app_class, speed_class};
     let mbps = |b: f64| if b > 0.0 { format!("{:.1} MB/s", b / 1e6) } else { "…".into() };
     let iops = |x: f64| if x > 0.0 { format!("{x:.0} IOPS  ({:.2} MB/s)", x * 4096.0 / 1e6) } else { "…".into() };
-    egui::Grid::new("bench").num_columns(2).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
+    let seq = r.seq_read.max(r.seq_write).max(1.0);
+    let rnd = r.rand_read.max(r.rand_write).max(1.0);
+    egui::Grid::new("bench").num_columns(3).spacing([18.0, 4.0]).striped(true).show(ui, |ui| {
         ui.label("Sequential read");
         ui.label(mbps(r.seq_read));
+        visuals::small_bar(ui, (r.seq_read / seq) as f32, green());
         ui.end_row();
         ui.label("Sequential write");
         ui.label(mbps(r.seq_write));
+        visuals::small_bar(ui, (r.seq_write / seq) as f32, green());
         ui.end_row();
         ui.label("Random 4K read");
         ui.label(iops(r.rand_read));
+        visuals::small_bar(ui, (r.rand_read / rnd) as f32, theme::pal().link);
         ui.end_row();
         ui.label("Random 4K write");
         ui.label(iops(r.rand_write));
+        visuals::small_bar(ui, (r.rand_write / rnd) as f32, theme::pal().link);
         ui.end_row();
         if r.rand_write > 0.0 {
             ui.label("Meets");
@@ -1407,6 +1450,10 @@ fn show_layout(ui: &mut egui::Ui, a: &Analysis) {
     } else if a.is_rpi {
         ui.label(RichText::new("Detected: Raspberry Pi card").color(green()));
     }
+    if a.disk_size > 0 {
+        visuals::panel(ui, |ui| visuals::layout_bar(ui, a));
+        ui.add_space(4.0);
+    }
     egui::Grid::new("parts").striped(true).num_columns(6).spacing([16.0, 3.0]).show(ui, |ui| {
         for h in ["#", "Type", "Size", "Filesystem", "Label", "Used"] {
             ui.label(RichText::new(h).strong());
@@ -1499,14 +1546,18 @@ impl App {
         let gap = ui.spacing().item_spacing.x;
         let card = theme::sz(CARD_W) + 26.0;
         let per = (((ui.available_width() + gap) / (card + gap)).floor() as usize).max(1);
-        for row in theme::THEMES.chunks(per) {
-            ui.horizontal(|ui| {
-                for t in row {
-                    if theme_card(ui, t, self.settings.theme == t.id).clicked() {
-                        new_theme = Some(t.id);
+        for (title, dark) in [("Dark", true), ("Light", false)] {
+            ui.label(RichText::new(title).strong());
+            let list: Vec<_> = theme::THEMES.iter().filter(|t| t.dark == dark).collect();
+            for row in list.chunks(per) {
+                ui.horizontal(|ui| {
+                    for t in row {
+                        if theme_card(ui, t, self.settings.theme == t.id).clicked() {
+                            new_theme = Some(t.id);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
         if let Some(id) = new_theme {
             self.settings.theme = id.into();
@@ -1514,6 +1565,9 @@ impl App {
         }
         let p = theme::pal();
         ui.label(format!("{}  Text contrast {:.1}:1 (7:1 or more is the highest standard, WCAG AAA).", p.note, theme::contrast(p.text, p.bg)));
+        if ui.checkbox(&mut self.settings.motion, "Moving pictures while a job runs").changed() {
+            self.settings_changed(&ctx, false);
+        }
         ui.add_space(12.0);
 
         // ---- text
@@ -1650,12 +1704,17 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| self.top(ui));
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status(ui));
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                Tab::Backup => self.backup_tab(ui),
-                Tab::Restore => self.restore_tab(ui),
-                Tab::Diagnostics => self.diagnostics_tab(ui),
-                Tab::Recovery => self.recovery_tab(ui),
-                Tab::Settings => self.settings_tab(ui),
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if self.job_tab == Some(self.tab) {
+                    self.job_scene(ui);
+                }
+                match self.tab {
+                    Tab::Backup => self.backup_tab(ui),
+                    Tab::Restore => self.restore_tab(ui),
+                    Tab::Diagnostics => self.diagnostics_tab(ui),
+                    Tab::Recovery => self.recovery_tab(ui),
+                    Tab::Settings => self.settings_tab(ui),
+                }
             });
         });
         self.confirm_window(ctx);
@@ -1667,14 +1726,80 @@ impl eframe::App for App {
         let analysing = (self.analysis.lock().unwrap().is_none() && self.analysed.is_some())
             || (self.d_analysis.lock().unwrap().is_none() && self.d_analysed.is_some());
         if self.job.is_some() || analysing {
-            ctx.request_repaint_after(Duration::from_millis(150));
+            let moving = self.job.is_some() && self.settings.motion && self.job_tab == Some(self.tab);
+            ctx.request_repaint_after(Duration::from_millis(if moving { 40 } else { 150 }));
         }
+    }
+}
+
+/// Made-up card and job for screenshots and tests of the screens. Nothing real is read or written.
+#[cfg(feature = "dev-unelevated")]
+impl App {
+    fn sample_data(&mut self, what: &str) {
+        use crate::partition::{Part, Scheme, Table};
+        let part = |num, start, size, name: &str| Part {
+            num, start, size, type_name: name.into(), mbr_type: 0x83, gpt_type: String::new(), name: String::new(), container: false,
+        };
+        let parts = vec![part(1, 4 << 20, 536_870_912, "FAT32"), part(2, 541_065_216, 31_000_000_000, "Linux")];
+        let used = [(4u64 << 20, 86_720_000u64), (541_065_216, 5_400_000_000)].map(|(s, n)| crate::util::Ranges(vec![(s, s + n)]));
+        let fs = ["FAT32|bootfs", "ext4|rootfs"].iter().zip(&used).map(|(k, u)| {
+            let (kind, label) = k.split_once('|').unwrap();
+            crate::fs::FsInfo { kind: kind.into(), label: label.into(), used: Some(u.clone()), ..Default::default() }
+        });
+        let a = Analysis {
+            disk_size: 63_864_569_856,
+            fs: fs.collect(),
+            image_end: 31_541_065_216,
+            used: crate::util::Ranges(used.iter().flat_map(|r| r.0.clone()).collect()),
+            os_name: Some("RaspberryPiOS_trixie".into()),
+            is_rpi: true,
+            suggested_name: "RaspberryPiOS_trixie_sample".into(),
+            notes: vec![],
+            table: Table { scheme: Scheme::Mbr, parts, end: 31_541_065_216 },
+        };
+        let d = DiskInfo { path: "sample".into(), id: "Sample".into(), model: "Sample card".into(), size: a.disk_size, sector: 512, bus: "USB".into(), mounts: vec!["E:".into()] };
+        self.demo = true;
+        self.elevated = true;
+        self.disk_err = None;
+        let sel = Some(d.path.clone());
+        self.disks = vec![d];
+        (self.b_sel, self.r_sel, self.d_sel) = (sel.clone(), sel.clone(), sel.clone());
+        (self.analysed, self.d_analysed, self.bench_disk) = (sel.clone(), sel.clone(), sel);
+        self.analysis = Arc::new(Mutex::new(Some(Ok(a.clone()))));
+        self.d_analysis = Arc::new(Mutex::new(Some(Ok(a))));
+        self.r_image = Some("RaspberryPiOS_trixie_sample.img.gz".into());
+        self.r_size = Some(if what == "toolarge" { 128_000_000_000 } else { 31_541_065_216 });
+        self.bench = Arc::new(Mutex::new(Some(crate::bench::BenchResult { seq_read: 92.4e6, seq_write: 38.1e6, rand_read: 2410.0, rand_write: 612.0 })));
+        let (name, phase) = match what {
+            "backup" => ("Backup", "Reading card"),
+            "verify" => ("Backup", "Verifying image file"),
+            "restore" => ("Restore", "Writing card"),
+            "scan" => ("Surface scan", "Surface scan (read-only)"),
+            _ => return,
+        };
+        let p = Arc::new(Progress::new(false));
+        p.phase(phase, 5_486_720_000);
+        p.done.store(2_500_000_000, Relaxed);
+        *p.phase_start.lock().unwrap() -= Duration::from_secs(34);
+        self.speed.past = (0..120).map(|i| 72e6 + 9e6 * (i as f32 * 0.35).sin() - if (60..72).contains(&i) { 30e6 } else { 0.0 }).collect();
+        self.job_name = name.into();
+        let q = p.clone();
+        std::thread::spawn(move || {
+            while q.done.load(Relaxed) < 5_400_000_000 {
+                std::thread::sleep(Duration::from_millis(50));
+                q.done.fetch_add(3_600_000, Relaxed);
+            }
+        });
+        self.job = Some(p);
     }
 }
 
 #[cfg(unix)]
 fn relaunch_elevated() {
     let Ok(exe) = std::env::current_exe() else { return };
+    // An AppImage is mounted for its own user only; root must start the file itself.
+    #[cfg(target_os = "linux")]
+    let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).unwrap_or(exe);
     #[cfg(target_os = "linux")]
     let r = {
         let mut c = std::process::Command::new("pkexec");

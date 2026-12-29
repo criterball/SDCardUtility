@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=SD Card Utility
+GenericName=SD card backup and restore
+Comment=Back up, restore, test and rescue SD cards
+Exec=sdcardutility
+Icon=sdcardutility
+Categories=Utility;System;
+Keywords=sd;card;raspberry;image;backup;restore;flash;
+Terminal=false
